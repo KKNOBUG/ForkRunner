@@ -103,7 +103,7 @@ class ProjectConfig(BaseSettings):
     """
     APP_DOCS_URL: str = "/toolbox/docs"
     APP_REDOC_URL: str = "/toolbox/redoc"
-    APP_OPENAPI_URL: str = "/krun/openapi_url"
+    APP_OPENAPI_URL: str = "/toolbox/openapi_url"
     APP_OPENAPI_JS_URL: str = "/static/swagger-ui/swagger-ui-bundle.js"
     APP_OPENAPI_CSS_URL: str = "/static/swagger-ui/swagger-ui.css"
     APP_OPENAPI_ENHANCER_URL: str = "/static/swagger-ui/swagger-ui-enhancer.js"
@@ -114,11 +114,8 @@ class ProjectConfig(BaseSettings):
 
     # 调试配置
     SERVER_APP: str = "backend_main:app"
-    OPEN_API_RELAY_URL: str = Field(
-        default="", validation_alias=AliasChoices("OPEN_API_RELAY_URL", "OPENAI_RELAY_URL")
-    )
     # SERVER_HOST: str = ShellUtils.acquire_localhost()
-    SERVER_HOST: str = "192.168.213.76"
+    SERVER_HOST: str = "192.168.192.76"
     SERVER_SYSTEM: str = platform.system()
     # 服务启动端口：开发8520 / 测试8522 / 生产8521，由各环境文件提供
     SERVER_PORT: int = Field(..., ge=1, le=65535, description="服务启动端口")
@@ -135,6 +132,7 @@ class ProjectConfig(BaseSettings):
     THIRD_PARTY_USER_AUTH_URL: str = Field(..., description="第三方迁移用户的校验地址")
     # 第三方应用信息的同步地址
     THIRD_PARTY_SYNC_APPS_URL: str = Field(..., description="第三方应用信息的同步地址")
+    OPEN_API_RELAY_URL: str = Field(default="", validation_alias=AliasChoices("OPEN_API_RELAY_URL", "OPENAI_RELAY_URL"))
 
     # 日志相关参数配置
     LOGGER_FILE_NAME_PREFIX: str = "执行日志"
