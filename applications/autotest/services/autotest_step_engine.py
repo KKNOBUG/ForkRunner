@@ -208,7 +208,7 @@ class StepExecutionContext:
         :param report_code: 报告编码，用于保存步骤明细
         :param dataset_name: 参数化时传入的数据集名称，HTTP/TCP执行器据此 + case_id/step_code查表取数
         :param http_client: 可选HTTP客户端，不传则在__aenter__中创建
-        :param initial_variables: 初始会话变量列表List[StepVariablesBase]；先置入session_variables再整体解析占位符，池内变量互引可求值
+        :param initial_variables: 初始会话变量列表List[StepVariablesBase]；重置会话池后按声明顺序逐项解析，池内变量互引取已求值结果
         :param pending_details: save_report 时收集待落库明细的列表；非None时_save_step_detail仅追加不写库
         """
         self.case_id = case_id
@@ -479,20 +479,32 @@ class StepExecutionContext:
             finished_variables=self
         )
 
+    def resolve_session_variables_in_order(self, variables: Optional[List[StepVariablesBase]], *, step_code: Optional[str] = None) -> None:
+        """
+        按声明顺序逐项解析会话变量占位符并即时合并回会话池。
+
+        :param variables: 待解析的会话变量列表，None按空列表处理
+        :param step_code: 日志归属的步骤标识
+        :return: None
+        """
+        # 每项解析后立即写回会话池，后项的${ref}据此读到前项已求值结果；整段解析会让引用读到
+        # 解析前的旧值或原始占位符，导致被引用变量的函数占位符被再次执行而与本变量取值不一致
+        for item in variables or []:
+            resolved_value: Any = self.resolve_placeholders(item.value, step_code=step_code)
+            self.update_variables([item.model_copy(update={"value": resolved_value})], scope="session_variables")
+
     def initialize_session_variables(self, initial_variables: Optional[List[StepVariablesBase]]) -> List[StepVariablesBase]:
         """
-        重置会话变量池并求值，先置入原始池再整体解析函数占位符。
+        重置会话变量池并按声明顺序逐项求值。
 
         :param initial_variables: 原始初始变量池(未解析)，None按空池处理
         :return: 解析后的会话变量池，与self.session_variables指向同一列表(执行期就地追加对调用方可见)
         """
-        # 执行中途进入被引用用例时复用此入口，使被引用用例与宿主用例做相同的变量池初始化，
-        # 避免中途替换/并入的池绕过首次解析而残留${generate_xxx()}字面量；
-        # “先置入再解析”使变量互引只在本池内求值（不回看宿主池），维持引用域半隔离语义
-        self.session_variables = list(initial_variables or [])
-        resolved: List[StepVariablesBase] = self.resolve_placeholders(self.session_variables) or []
-        self.session_variables = resolved
-        return resolved
+        # 执行中途进入被引用用例时复用此入口，使被引用用例与宿主用例做相同的变量池初始化；
+        # 先清空再逐项构建，使变量互引只在本池内求值（不回看宿主池），维持引用域半隔离语义
+        self.session_variables = []
+        self.resolve_session_variables_in_order(initial_variables)
+        return self.session_variables
 
     def resolve_xml_placeholders(self, xml_text: str, step_code: Optional[str] = None) -> str:
         """
@@ -1577,7 +1589,7 @@ class BaseStepExecutor:
                 step_defined_variables: List[StepVariablesBase] = [
                     item for item in (self.step.defined_variables or [])
                     if isinstance(item, StepVariablesBase) and item.key and item.key.strip()
-                    and item.key not in self.excluded_defined_variable_keys
+                       and item.key not in self.excluded_defined_variable_keys
                 ]
                 # 将当前步骤的 defined_variables 注入到 context，供占位符解析使用
                 resolved_defined_variables: List[StepVariablesBase] = self.context.resolve_placeholders(
@@ -2700,19 +2712,16 @@ class UserVariablesStepExecutor(BaseStepExecutor):
 
     async def _execute(self, result: StepExecutionResult) -> None:
         """
-        解析 step.session_variables 中的占位符并合并到会话变量池。
+        按声明顺序逐项解析 step.session_variables 并合并到会话变量池。
 
         :param result: 本步执行结果
         :raises StepExecutionError: 占位符解析或写入会话池失败
         :return: None
         """
         try:
-            session_variables_raw: List[StepVariablesBase] = self.step.session_variables
-            if not session_variables_raw:
+            if not self.step.session_variables:
                 return
-            session_variables_resolved: List[StepVariablesBase] = self.context.resolve_placeholders(session_variables_raw, step_code=self.step_code)
-            if session_variables_resolved:
-                self.context.update_variables(session_variables_resolved, scope="session_variables")
+            self.context.resolve_session_variables_in_order(self.step.session_variables, step_code=self.step_code)
         except Exception as e:
             result.success = False
             result.error = AutoTestToolService.format_step_error_message(step=self.step, exception=e, is_child_step=False)
@@ -2755,7 +2764,7 @@ class BaseQuoteCaseStepExecutor(BaseStepExecutor):
         # 同名提取/断言则按执行先后自然覆盖；返回 model_copy 副本不修改被引用用例树上的原对象
         if not self.allowed_merge_and_override_fields:
             return quote_step
-        if quote_step.step_type not in (AutoTestStepType.HTTP, AutoTestStepType.TCP, AutoTestStepType.OPEN_API):
+        if quote_step.step_type not in (AutoTestStepType.HTTP, AutoTestStepType.TCP):
             return quote_step
         update: Dict[str, Any] = {}
         for field_name in self.allowed_append_fields_container:
@@ -2879,16 +2888,14 @@ class BaseQuoteCaseStepExecutor(BaseStepExecutor):
                     step_code=self.step_code
                 )
             else:
-                # 共享(公共接口)：被引用用例初始池解析后按"输出主导"并入宿主池，同名覆盖宿主，
+                # 共享(公共接口)：被引用用例初始池逐项解析后按"输出主导"并入宿主池，同名覆盖宿主，
                 # 与半隔离收口的回灌方向统一（引用池覆盖宿主同名）；被引用用例步骤直接在宿主池上执行，产出即时回灌宿主。
                 # 必须就地update_variables而非整段替换：嵌套引用时外层半隔离池局部变量与context.session_variables
                 # 须保持同一列表对象，替换会使外层finally回灌读到执行前的旧池而丢失内层产出。
-                resolved_initial: List[StepVariablesBase] = self.context.resolve_placeholders(quote_initial_pool) or []
-                if resolved_initial:
-                    self.context.update_variables(resolved_initial, scope="session_variables")
+                self.context.resolve_session_variables_in_order(quote_initial_pool)
                 self.context.log(
                     f"【{self.quote_step_label}】输出主导并入被引用用例(id={quote_case_id})初始变量池"
-                    f"({len(resolved_initial)}项, 同名覆盖宿主)",
+                    f"({len(quote_initial_pool)}项, 同名覆盖宿主)",
                     step_code=self.step_code
                 )
 
@@ -3633,7 +3640,7 @@ class RedisStepExecutor(BaseStepExecutor):
                 operate_project_name: str = redis_operate.project_name
                 operate_variable_name: str = redis_operate.variable_name
                 operate_database_name: str = (
-                    current_op_execute_cfg.database_name or redis_operate.database_name or ""
+                        current_op_execute_cfg.database_name or redis_operate.database_name or ""
                 ).strip()
                 operate_desc: Optional[str] = redis_operate.desc
                 operate_result_count: str = f"{operate_variable_name}_count"
@@ -4589,6 +4596,7 @@ class AutoTestStepExecutionEngine:
         :param root_step_code: 根步骤的step_code，用于写回context.logs
         :return: None
         """
+
         # 汇总顺序为 step_code 字符串字典序（不是 step_no），与执行顺序可能不一致；根步骤自身已有
         # 日志时保持在最前，子步日志追加在后
         # 递归收集 step_code（函数名沿用历史命名，实际返回的是 step_code 而非 step_no）
