@@ -90,7 +90,7 @@ class AutoTestToolService:
         args_value = str(getattr(args_type, "value", args_type) or "").strip().lower()
         if args_value == AutoTestReqArgsType.XML.value:
             return True
-        if args_value == AutoTestReqArgsType.JSON.value:
+        if args_value in (AutoTestReqArgsType.JSON.value, AutoTestReqArgsType.RAW.value):
             return False
         return bool(cls.extract_xml_payload_text(request_text, request_body))
 

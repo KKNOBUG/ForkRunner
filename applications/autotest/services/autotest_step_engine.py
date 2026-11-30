@@ -21,8 +21,11 @@ if TYPE_CHECKING:
     # 仅类型检查期导入：dependencies 会反向依赖 autotest_step_crud，而后者导入本模块，运行期导入将形成循环依赖
     from applications.autotest.dependencies import AutoTestServices
 
+from applications.autotest.services.autotest_runtime.raw_text import raw_request_json, render_raw_text
+
 from applications.autotest.services.autotest_runtime.protocol_http import (
     assemble_http_body_payloads,
+    sent_http_body_text,
     build_httpx_request_kwargs,
 )
 from applications.autotest.services.autotest_runtime.protocol_tcp import (
@@ -1205,7 +1208,7 @@ class BaseStepExecutor:
         :param step: 当前步骤模型，含step_type、step_code、defined_variables等
         :param context: 执行上下文，用于变量、日志、HTTP请求等
         """
-        self.step = step
+        self.step = step.active_request() if step.step_type in (AutoTestStepType.HTTP, AutoTestStepType.TCP) else step
         # 同一用例内共享的执行上下文
         self.context = context
 
@@ -3082,9 +3085,10 @@ class TcpStepExecutor(BaseStepExecutor):
             if not request_project_id:
                 raise StepExecutionError("【TCP请求】参数[request_project_id]不能为空")
 
+            is_raw = self.step.request_args_type == AutoTestReqArgsType.RAW
             request_body = AutoTestToolService.try_serialize_request_body(self.step.request_body)
             request_text = self.step.request_text
-            if AutoTestToolService.has_dataset_payload(step_struct):
+            if not is_raw and AutoTestToolService.has_dataset_payload(step_struct):
                 is_xml = AutoTestToolService.resolve_datagram_is_xml(self.step.request_args_type, request_text, request_body)
                 if is_xml:
                     xml_source = request_text if isinstance(request_text, str) and request_text.strip() else (
@@ -3141,7 +3145,12 @@ class TcpStepExecutor(BaseStepExecutor):
                     self.step.request_args_type == AutoTestReqArgsType.XML
                     or text_after_ds.strip().startswith("<")
             )
-            if use_xml_placeholders and request_text:
+            if is_raw:
+                request_text = render_raw_text(
+                    request_text or "", self.context, lambda msg: self.context.log(msg, step_code=self.step_code),
+                    engine=True, scene=(step_struct or {}).get("body"),
+                )
+            elif use_xml_placeholders and request_text:
                 request_text = self.context.resolve_xml_placeholders(
                     xml_text=request_text,
                     step_code=self.step_code,
@@ -3156,6 +3165,9 @@ class TcpStepExecutor(BaseStepExecutor):
             payload = select_tcp_payload(
                 request_args_type_raw, request_text=request_text, request_body=request_body
             )
+
+            if request_args_type_raw == AutoTestReqArgsType.JSON and isinstance(payload, (dict, list)):
+                request_text = orjson.dumps(payload).decode("utf-8")
 
             frame_config = resolve_tcp_frame_config(self.step)
             max_response_bytes = TCP_MAX_RESPONSE_BYTES
@@ -3228,9 +3240,13 @@ class TcpStepExecutor(BaseStepExecutor):
                 "response_bytes": len(resp_bytes) if isinstance(resp_bytes, (bytes, bytearray)) else None,
             }
 
-            request_json_for_extract, request_text_for_extract = resolve_tcp_request_extract_sources(
-                request_body=request_body, request_text=request_text, payload=payload
-            )
+            if is_raw:
+                request_json_for_extract = raw_request_json(request_text, self.step.extract_variables, self.step.assert_validators)
+                request_text_for_extract = request_text
+            else:
+                request_json_for_extract, request_text_for_extract = resolve_tcp_request_extract_sources(
+                    request_body=request_body, request_text=request_text, payload=payload
+                )
             self.apply_extract_and_assert(
                 result,
                 step_label="TCP请求",
@@ -3910,6 +3926,7 @@ class HttpStepExecutor(BaseStepExecutor):
             request_form_data: Optional[Dict[str, Any]] = AutoTestToolService.convert_list_to_dict_for_http(self.step.request_form_data)
             request_form_urlencoded: Optional[Dict[str, Any]] = AutoTestToolService.convert_list_to_dict_for_http(self.step.request_form_urlencoded)
             request_form_file: Optional[Dict[str, Any]] = AutoTestToolService.convert_list_to_dict_for_http(self.step.request_form_file)
+            is_raw = self.step.request_args_type == AutoTestReqArgsType.RAW
             request_body: Any = AutoTestToolService.try_serialize_request_body(self.step.request_body)
             request_text: Optional[str] = self.step.request_text
 
@@ -3918,7 +3935,7 @@ class HttpStepExecutor(BaseStepExecutor):
                 head_map = step_struct.get("head") or {}
                 body_map = step_struct.get("body") or {}
                 is_xml = AutoTestToolService.resolve_datagram_is_xml(self.step.request_args_type, request_text, request_body)
-                if is_xml:
+                if is_xml or is_raw:
                     out = AutoTestToolService.replace_json_datagram(
                         head_map=head_map,
                         body_map={},
@@ -3929,14 +3946,15 @@ class HttpStepExecutor(BaseStepExecutor):
                         logger_object=lambda msg: self.context.log(msg, step_code=self.step_code),
                     )
                     request_header = out["headers"]
-                    xml_source = request_text if isinstance(request_text, str) and request_text.strip() else (
-                        request_body if isinstance(request_body, str) else None
-                    )
-                    request_text = AutoTestToolService.replace_xml_datagram(
-                        body_map=body_map,
-                        request_text=xml_source,
-                        logger_object=lambda msg: self.context.log(msg, step_code=self.step_code),
-                    )
+                    if not is_raw:
+                        xml_source = request_text if isinstance(request_text, str) and request_text.strip() else (
+                            request_body if isinstance(request_body, str) else None
+                        )
+                        request_text = AutoTestToolService.replace_xml_datagram(
+                            body_map=body_map,
+                            request_text=xml_source,
+                            logger_object=lambda msg: self.context.log(msg, step_code=self.step_code),
+                        )
                 else:
                     out = AutoTestToolService.replace_json_datagram(
                         head_map=head_map,
@@ -3953,7 +3971,7 @@ class HttpStepExecutor(BaseStepExecutor):
                     request_form_data = out["form_data"]
                     request_form_urlencoded = out["urlencoded"]
                     request_params = out["params"]
-                    # RAW/未指定类型且正文以JSON文本提供时，payload 走 request_text；
+                    # 未指定类型且正文以JSON文本提供时，payload 走 request_text；
                     # 数据驱动修改的是解析后的 request_body，必须同步回写文本，否则替换结果不会生效。
                     if (
                             isinstance(request_body, (dict, list))
@@ -3991,7 +4009,12 @@ class HttpStepExecutor(BaseStepExecutor):
                 variables=request_body,
                 step_code=self.step_code
             )
-            if AutoTestToolService.resolve_datagram_is_xml(self.step.request_args_type, request_text, request_body) and request_text:
+            if is_raw:
+                request_text = render_raw_text(
+                    request_text or "", self.context, lambda msg: self.context.log(msg, step_code=self.step_code),
+                    engine=True, scene=(step_struct or {}).get("body"),
+                )
+            elif AutoTestToolService.resolve_datagram_is_xml(self.step.request_args_type, request_text, request_body) and request_text:
                 request_text = self.context.resolve_xml_placeholders(
                     xml_text=request_text,
                     step_code=self.step_code,
@@ -4048,6 +4071,8 @@ class HttpStepExecutor(BaseStepExecutor):
                 content=content_payload,
                 files=file_payload,
             )
+            request_text = sent_http_body_text(response.request, payloads)
+            result.request["request_text"] = request_text
             try:
                 cookies: Dict[str, Any] = {}
                 if response.cookies:
@@ -4074,11 +4099,8 @@ class HttpStepExecutor(BaseStepExecutor):
                 response_json = None
 
             request_json_for_extract = json_payload if isinstance(json_payload, (dict, list)) else None
-            if request_json_for_extract is None and isinstance(request_body, (dict, list)):
-                request_json_for_extract = request_body
-            request_text_for_extract = request_text if request_text not in (None, "") else (
-                data_payload if isinstance(data_payload, str) else None
-            )
+            if is_raw:
+                request_json_for_extract = raw_request_json(request_text, self.step.extract_variables, self.step.assert_validators)
             # 提取成功项已由管线经 finished_variables 即时写回会话池；execute() 的 finally 会再按 result.extract_variables 幂等合并一次
             self.apply_extract_and_assert(
                 result,
@@ -4087,7 +4109,7 @@ class HttpStepExecutor(BaseStepExecutor):
                 response_json=response_json,
                 response_headers=result.response.get("response_header") if result.response else None,
                 response_cookies=result.response.get("response_cookie") if result.response else None,
-                request_text=request_text_for_extract,
+                request_text=request_text,
                 request_json=request_json_for_extract,
                 request_headers=request_header,
                 request_cookies=AutoTestToolService.parse_cookie_header(request_header),

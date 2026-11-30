@@ -2,6 +2,7 @@
 import re
 from typing import Optional, List, Dict, Any, Type
 
+from typing_extensions import Self
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
 from applications.autotest.schemas.autotest_case_schema import AutoTestCaseUpdate
@@ -190,6 +191,22 @@ class AutoTestStepReqBase(BaseModel):
     tcp_encoding: Optional[str] = Field(None, max_length=32, description="TCP文本编码")
     tcp_hex_string: Optional[bool] = Field(None, description="TCP HEX报文开关")
     tcp_response_timeout: Optional[float] = Field(None, ge=0, description="TCP响应接收超时")
+
+    def active_request(self) -> Self:
+        """取得只包含当前类型正文的执行用请求。
+
+        :return: 显式类型的请求副本或沿用历史推断规则的原请求
+        """
+        kind = self.request_args_type
+        if kind is None:
+            return self
+        return self.model_copy(update={
+            "request_body": self.request_body if kind == AutoTestReqArgsType.JSON else None,
+            "request_text": self.request_text if kind in (AutoTestReqArgsType.RAW, AutoTestReqArgsType.XML) else None,
+            "request_form_data": self.request_form_data if kind == AutoTestReqArgsType.FORM_DATA else None,
+            "request_form_file": self.request_form_file if kind == AutoTestReqArgsType.FORM_DATA else None,
+            "request_form_urlencoded": self.request_form_urlencoded if kind == AutoTestReqArgsType.X_WWW_FORM_URLENCODED else None,
+        })
 
     @field_validator(
         "request_header",

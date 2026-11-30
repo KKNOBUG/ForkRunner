@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+from enums import AutoTestStepType
 from typing import Any, Dict, List, Set
 
 from applications.autotest.schemas.autotest_step_schema import (
@@ -114,6 +115,8 @@ class VariableFlowValidation:
 
         def _step_ref_fields(step: AutoTestStepTreeUpdateItem) -> Dict[str, Any]:
             """返回该步骤中可能含${...}的字段及其值，供引用收集；值保持原类型由收集函数递归。"""
+            if step.step_type in (AutoTestStepType.HTTP, AutoTestStepType.TCP):
+                step = step.active_request()
             fields: Dict[str, Any] = {}
             for attr in (
                     "request_url", "request_port", "request_text", "request_body",

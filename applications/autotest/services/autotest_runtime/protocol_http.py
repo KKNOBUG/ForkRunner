@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import quote
 
+from httpx import Request
+
 from enums import AutoTestReqArgsType
 
 
@@ -21,6 +23,20 @@ class HttpBodyPayloads:
     file_payload: Optional[Any] = None
     # 最终请求头；XML 分支可能就地补充 Content-Type
     headers: Optional[Dict[str, Any]] = None
+
+
+def sent_http_body_text(request: Request, payloads: HttpBodyPayloads) -> Optional[str]:
+    """读取实际发送的HTTP文本正文供提取断言和报告使用。
+
+    :param request: 已发送的HTTP请求
+    :param payloads: 本次使用的正文载荷
+    :return: 文本或空值，文件表单由表单和文件字段记录
+    """
+    if payloads.file_payload is not None:
+        return None
+    if payloads.json_payload is not None or isinstance(payloads.data_payload, dict):
+        return request.content.decode("utf-8")
+    return payloads.content_payload if payloads.content_payload is not None else payloads.data_payload
 
 
 def assemble_http_body_payloads(

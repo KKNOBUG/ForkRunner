@@ -72,7 +72,8 @@ class ExecutorFieldsValidation:
                     missing.append("request_project_id")
                 if not step.request_config_mode:
                     missing.append("request_config_mode")
-                if not (step.request_text or step.request_body):
+                active = step.active_request()
+                if not active.request_text and active.request_body is None:
                     missing.append("request_text|request_body")
 
             elif step_type == AutoTestStepType.DATABASE:

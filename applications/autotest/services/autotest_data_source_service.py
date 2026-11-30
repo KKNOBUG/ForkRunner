@@ -5,6 +5,7 @@ from xml.etree import ElementTree
 
 import orjson
 
+from applications.autotest.services.autotest_runtime.raw_text import raw_variable_fields
 from applications.autotest.dependencies import AutoTestServices
 from applications.autotest.models.autotest_case_model import AutoTestCaseModel
 from applications.autotest.models.autotest_data_source_model import AutoTestDataSourceModel
@@ -473,7 +474,6 @@ class DataSourceService:
         :return: 分区名→{路径→原始值}映射，如{"HEAD": {"$.Token": "x"}, "BODY": {"$.id": 1}}
         """
         # HEAD取自请求头键值对；BODY按request_args_type分支采集：JSON展平叶子、XML展平XPath、PARAMS/FORM_DATA/X_WWW_FORM_URLENCODED取键值
-        # RAW/NONE/未指定类型默认无结构化字段，但正文为XML时同样按XPath展平（TCP/HTTP的RAW报文常直接存放XML，仅认xml类型会导致数据源矩阵与data_original为空）
         result: Dict[str, Dict[str, Any]] = {
             "HEAD": dict(cls._kv_originals(getattr(step, "request_header", None))),
             "BODY": {},
@@ -485,9 +485,9 @@ class DataSourceService:
                 result["BODY"] = cls._flatten_json_leaf_values(payload)
         elif args == AutoTestReqArgsType.XML.value:
             result["BODY"] = cls._flatten_xml_xpath_values(cls._xml_payload_text(step))
-        elif args in (AutoTestReqArgsType.RAW.value, AutoTestReqArgsType.NONE.value, ""):
-            # RAW/NONE 不是“无报文”，只是未声明结构；正文是XML时按XML采集字段，
-            # 否则保持空BODY（纯文本/十六进制报文无法生成字段路径）。
+        elif args == AutoTestReqArgsType.RAW.value:
+            result["BODY"] = raw_variable_fields(step.request_text or "")
+        elif args in (AutoTestReqArgsType.NONE.value, ""):
             if AutoTestToolService.resolve_datagram_is_xml(
                     getattr(step, "request_args_type", None),
                     getattr(step, "request_text", None),
@@ -512,7 +512,6 @@ class DataSourceService:
         """
         按请求参数类型收集BODY分区路径。
         """
-        # raw/none 正文为XML时进入BODY；纯文本/十六进制及文件型form-data不进入
         return list(cls._collect_step_partition(step).get("BODY", {}))
 
     @classmethod

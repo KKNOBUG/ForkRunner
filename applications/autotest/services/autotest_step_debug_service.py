@@ -10,6 +10,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import httpx
 import orjson
 
+from applications.autotest.services.autotest_runtime.raw_text import raw_request_json, render_raw_text
 from applications.autotest.dependencies import AutoTestServices
 from applications.autotest.schemas.autotest_step_schema import (
     AutoTestHttpDebugRequest,
@@ -27,6 +28,7 @@ from applications.autotest.services.autotest_runtime.builtin_variables import (
 )
 from applications.autotest.services.autotest_runtime.protocol_http import (
     assemble_http_body_payloads,
+    sent_http_body_text,
     build_httpx_request_kwargs,
     format_byte_size,
     infer_http_actual_body,
@@ -455,6 +457,7 @@ class StepDebugService:
         """
         # 流程：合并变量池 → 相对URL按env_id+config_mode解析环境配置并注入内置变量 → 解析占位符 →
         # 组装报文 → httpx请求（响应30秒/建连15秒超时、不读系统代理）→ 回显响应并按执行口径提取/断言
+        debug_in = debug_in.active_request()
         step_name = debug_in.step_name
         request_project_id = debug_in.request_project_id
         request_env_id: Optional[int] = debug_in.env_id
@@ -550,7 +553,9 @@ class StepDebugService:
                 value=request_body, logger_object=log, finished_variables=finished_variables
             )
         if request_text is not None:
-            if AutoTestToolService.resolve_datagram_is_xml(request_args_type, request_text, request_body):
+            if request_args_type == AutoTestReqArgsType.RAW:
+                request_text = render_raw_text(request_text, finished_variables, log)
+            elif AutoTestToolService.resolve_datagram_is_xml(request_args_type, request_text, request_body):
                 request_text = AutoTestToolService.resolve_xml_placeholders(
                     xml_text=request_text, logger_object=log, finished_variables=finished_variables
                 )
@@ -630,15 +635,13 @@ class StepDebugService:
             for cookie in response.cookies.jar:
                 response_cookies[cookie.name] = cookie.value
 
-        # 提取/断言取实际发出的报文：优先序列化后的json_payload，回退原始request_body
+        # 提取和断言使用本次发送的正文。
         request_json_for_extract = (
             payloads.json_payload if isinstance(payloads.json_payload, (dict, list)) else None
         )
-        if request_json_for_extract is None and isinstance(request_body, (dict, list)):
-            request_json_for_extract = request_body
-        request_text_for_extract = request_text if request_text not in (None, "") else (
-            payloads.data_payload if isinstance(payloads.data_payload, str) else None
-        )
+        if request_args_type == AutoTestReqArgsType.RAW:
+            request_json_for_extract = raw_request_json(request_text, extract_variables, assert_validators)
+        request_text_for_extract = sent_http_body_text(response.request, payloads)
 
         extract_results, validator_results = cls.run_extract_and_assert_for_debug(
             extract_variables=extract_variables,
@@ -683,7 +686,7 @@ class StepDebugService:
                 "params": params,
                 "body_type": actual_body_type,
                 "body": actual_body,
-                "request_text": request_text,
+                "request_text": request_text_for_extract,
             },
         )
         LOGGER.info(
@@ -716,6 +719,7 @@ class StepDebugService:
 
         # 流程：按env_id+config_mode解析环境配置 → 注入内置变量 → 解析占位符 → 按帧配置组包 →
         # 单次收发 → 解析响应并按执行口径提取/断言。长连接暂未实现，按短连接降级
+        debug_in = debug_in.active_request()
         step_name = debug_in.step_name
         request_project_id = debug_in.request_project_id
         request_env_id: Optional[int] = debug_in.env_id
@@ -792,7 +796,9 @@ class StepDebugService:
                 value=request_body, logger_object=log, finished_variables=finished_variables
             )
         elif request_text is not None:
-            if AutoTestToolService.resolve_datagram_is_xml(request_args_type, request_text, request_body):
+            if request_args_type == AutoTestReqArgsType.RAW:
+                request_text = render_raw_text(request_text, finished_variables, log)
+            elif AutoTestToolService.resolve_datagram_is_xml(request_args_type, request_text, request_body):
                 request_text = AutoTestToolService.resolve_xml_placeholders(
                     xml_text=request_text, logger_object=log, finished_variables=finished_variables
                 )
@@ -862,9 +868,13 @@ class StepDebugService:
             encoding=frame_config.encoding,
             hex_string=frame_config.hex_string,
         )
-        request_json_for_extract, request_text_for_extract = resolve_tcp_request_extract_sources(
-            request_body=request_body, request_text=request_text
-        )
+        if request_args_type == AutoTestReqArgsType.RAW:
+            request_json_for_extract = raw_request_json(request_text, extract_variables, assert_validators)
+            request_text_for_extract = request_text
+        else:
+            request_json_for_extract, request_text_for_extract = resolve_tcp_request_extract_sources(
+                request_body=request_body, request_text=request_text
+            )
 
         extract_results, validator_results = cls.run_extract_and_assert_for_debug(
             extract_variables=extract_variables,
