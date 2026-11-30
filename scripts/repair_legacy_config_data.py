@@ -42,8 +42,8 @@ backend/output/legacy_data_backup_{db}_{时间戳}.json；解析不到/多义的
 任务整体排除待人工，明细/步骤按行跳过并列入清单；已修复行跳过（幂等）。
 
 用法（仓库根目录，连接参数缺省读 backend/.env，--host/--port/--user/--password/--database/--prefix 可覆盖）：
-    backend/.venv/bin/python -m backend.scripts.repair_legacy_config_data
-    backend/.venv/bin/python -m backend.scripts.repair_legacy_config_data --apply
+    backend/.venv/bin/python -m scripts.repair_legacy_config_data
+    backend/.venv/bin/python -m scripts.repair_legacy_config_data --apply
 """
 import argparse
 import datetime
@@ -517,9 +517,9 @@ def validate_repairs(ctx: RepairContext):
     try:
         if _REPO_ROOT not in sys.path:
             sys.path.insert(0, _REPO_ROOT)
-        from backend.applications.autotest.schemas.autotest_task_schema import (
+        from applications.autotest.schemas.autotest_task_schema import (
             AutoTestTaskCreate, AutoTestTaskCasesExecuteConfig)
-        from backend.applications.autotest.schemas import autotest_step_schema
+        from applications.autotest.schemas import autotest_step_schema
     except ImportError:
         AutoTestTaskCreate = None
     if AutoTestTaskCreate is not None:
