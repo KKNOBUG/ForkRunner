@@ -9,9 +9,9 @@ from applications.autotest.services.autotest_runtime.builtin_variables import st
 from configure import PROJECT_CONFIG
 
 
-RELAY_VARIABLES = ("appId", "requestId", "appSecret", "privateKey", "publicKey", "custNo", "timestamp")
+RELAY_VARIABLES = ("appId", "appSecret", "custNo", "privateKey", "publicKey", "timestamp")
 RELAY_SECRET_VARIABLES = frozenset({"appSecret", "privateKey"})
-OPTIONAL_RELAY_VARIABLES = {"requestId", "custNo", "timestamp"}
+OPTIONAL_RELAY_VARIABLES = {"custNo", "timestamp"}
 
 
 def relay_url() -> str:
@@ -47,7 +47,7 @@ def build_relay_payload(
         raise ValueError("执行环境缺少有效的业务端口")
     if not path.startswith("/") or path.startswith("//"):
         raise ValueError("业务路径必须是以 / 开头的相对路径")
-    fields = {"timestamp": "", "requestId": ""}
+    fields = {"timestamp": ""}
     for name in RELAY_VARIABLES:
         value = variables.get(name)
         if name in OPTIONAL_RELAY_VARIABLES and (value is None or (isinstance(value, str) and not value.strip())):
@@ -57,14 +57,13 @@ def build_relay_payload(
         if not isinstance(value, str) or not value.strip() or "${" in value:
             raise ValueError(f"请填写有效的步骤变量 {name}")
         fields[name] = value
-    if isinstance(body, dict) and isinstance(body.get("data"), dict):
-        body = body["data"]
     return {
         **fields,
         "ip": ip,
         "port": int(port),
         "url": path,
         "jsonStr": orjson.dumps(body).decode("utf-8"),
+        "requestId": "",
     }
 
 
