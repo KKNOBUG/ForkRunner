@@ -57,6 +57,12 @@ class AutoTestEnvListQuery(BaseModel):
     project_id: Optional[List[int]] = Field(None, description="应用ID列表")
 
 
+class AutoTestEnvNamesQuery(BaseModel):
+    """按应用ID列表查询环境名称映射入参。"""
+
+    project_ids: Optional[List[int]] = Field(None, description="应用ID列表")
+
+
 class AutoTestEnvPageSelect(BaseModel):
     """环境绑定分页列表查询入参：按应用、环境、节点类型、子配置过滤。"""
 

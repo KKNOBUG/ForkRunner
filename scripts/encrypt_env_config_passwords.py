@@ -18,8 +18,8 @@
 backend/output/env_password_backup_{db}_{时间戳}.json；超245字节的明文无法单块加密，按行跳过并列入清单。
 
 用法（仓库根目录，连接信息读 backend/.env）：
-    backend/.venv/bin/python -m backend.scripts.encrypt_env_config_passwords
-    backend/.venv/bin/python -m backend.scripts.encrypt_env_config_passwords --apply
+    backend/.venv/bin/python -m scripts.encrypt_env_config_passwords
+    backend/.venv/bin/python -m scripts.encrypt_env_config_passwords --apply
 """
 import argparse
 import base64
