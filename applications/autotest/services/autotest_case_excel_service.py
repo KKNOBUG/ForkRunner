@@ -21,6 +21,7 @@ from openpyxl.worksheet.hyperlink import Hyperlink
 from openpyxl.worksheet.worksheet import Worksheet
 from tortoise.transactions import in_transaction
 
+from applications.autotest.services.autotest_runtime.raw_text import raw_variable_fields
 from applications.autotest.models.autotest_case_model import AutoTestCaseModel
 from applications.autotest.models.autotest_env_config_model import AutoTestEnvConfigModel
 from applications.autotest.models.autotest_project_model import AutoTestProjectModel
@@ -485,7 +486,7 @@ class CaseExcelService:
         :param step: 步骤模型
         :return: [(JSONPath, 值)]
         """
-        # JSON走对象展平、XML走文档序展平、RAW整体作$.raw；表单类先映射到具体步骤字段再按键值展平
+        # JSON走对象展平、XML走文档序展平、RAW采集模板变量；表单类先映射到具体步骤字段再按键值展平
         args = getattr(step, "request_args_type", None)
         if args == AutoTestReqArgsType.JSON:
             body = getattr(step, "request_body", None)
@@ -495,7 +496,7 @@ class CaseExcelService:
             return cls._flatten_xml_to_jsonpath_pairs(text) if text else []
         if args == AutoTestReqArgsType.RAW:
             text = getattr(step, "request_text", None) or ""
-            return [("$.raw", text)] if text else []
+            return list(raw_variable_fields(text).items())
         attr = CaseScriptCodec.FORM_FIELD_BY_ARGS_TYPE.get(cls._enum_val(args))
         return cls._kv_to_pairs(getattr(step, attr, None)) if attr else []
 
@@ -1099,6 +1100,10 @@ class CaseExcelService:
                 start=cls.SCRIPT_DATA_START_ROW,
         ):
             cells = {name: cls._cell_text(excel_row[index]) for name, index in column_index.items()}
+            if cells["请求体类型"] == AutoTestReqArgsType.RAW.value:
+                raw_body = excel_row[column_index["请求体"]]
+                if isinstance(raw_body, str):
+                    cells["请求体"] = raw_body
             if not any(cells.values()):
                 continue
             row, errors = cls._parse_script_row(cells, row_no, sheet_protocol)

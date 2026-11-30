@@ -10,6 +10,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import httpx
 import orjson
 
+from applications.autotest.services.autotest_runtime.raw_text import raw_request_json, render_raw_text
 from applications.autotest.dependencies import AutoTestServices
 from applications.autotest.schemas.autotest_step_schema import (
     AutoTestHttpDebugRequest,
@@ -472,7 +473,7 @@ class StepDebugService:
         request_form_data = debug_in.request_form_data
         request_form_file = debug_in.request_form_file
         request_form_urlencoded = debug_in.request_form_urlencoded
-        request_body = debug_in.request_body
+        request_body = None if request_args_type == AutoTestReqArgsType.RAW else debug_in.request_body
         request_text = debug_in.request_text
         extract_variables = debug_in.extract_variables or []
         assert_validators = debug_in.assert_validators or []
@@ -550,7 +551,9 @@ class StepDebugService:
                 value=request_body, logger_object=log, finished_variables=finished_variables
             )
         if request_text is not None:
-            if AutoTestToolService.resolve_datagram_is_xml(request_args_type, request_text, request_body):
+            if request_args_type == AutoTestReqArgsType.RAW:
+                request_text = render_raw_text(request_text, finished_variables, log)
+            elif AutoTestToolService.resolve_datagram_is_xml(request_args_type, request_text, request_body):
                 request_text = AutoTestToolService.resolve_xml_placeholders(
                     xml_text=request_text, logger_object=log, finished_variables=finished_variables
                 )
@@ -636,6 +639,8 @@ class StepDebugService:
         )
         if request_json_for_extract is None and isinstance(request_body, (dict, list)):
             request_json_for_extract = request_body
+        if request_args_type == AutoTestReqArgsType.RAW:
+            request_json_for_extract = raw_request_json(request_text, extract_variables, assert_validators)
         request_text_for_extract = request_text if request_text not in (None, "") else (
             payloads.data_payload if isinstance(payloads.data_payload, str) else None
         )
@@ -722,7 +727,7 @@ class StepDebugService:
         request_config_mode: Optional[str] = (debug_in.request_config_mode or "").strip()
         request_args_type: Optional[AutoTestReqArgsType] = debug_in.request_args_type
         request_text = debug_in.request_text
-        request_body: Any = debug_in.request_body
+        request_body: Any = None if request_args_type == AutoTestReqArgsType.RAW else debug_in.request_body
         extract_variables = debug_in.extract_variables or []
         assert_validators = debug_in.assert_validators or []
 
@@ -792,7 +797,9 @@ class StepDebugService:
                 value=request_body, logger_object=log, finished_variables=finished_variables
             )
         elif request_text is not None:
-            if AutoTestToolService.resolve_datagram_is_xml(request_args_type, request_text, request_body):
+            if request_args_type == AutoTestReqArgsType.RAW:
+                request_text = render_raw_text(request_text, finished_variables, log)
+            elif AutoTestToolService.resolve_datagram_is_xml(request_args_type, request_text, request_body):
                 request_text = AutoTestToolService.resolve_xml_placeholders(
                     xml_text=request_text, logger_object=log, finished_variables=finished_variables
                 )
@@ -862,9 +869,13 @@ class StepDebugService:
             encoding=frame_config.encoding,
             hex_string=frame_config.hex_string,
         )
-        request_json_for_extract, request_text_for_extract = resolve_tcp_request_extract_sources(
-            request_body=request_body, request_text=request_text
-        )
+        if request_args_type == AutoTestReqArgsType.RAW:
+            request_json_for_extract = raw_request_json(request_text, extract_variables, assert_validators)
+            request_text_for_extract = request_text
+        else:
+            request_json_for_extract, request_text_for_extract = resolve_tcp_request_extract_sources(
+                request_body=request_body, request_text=request_text
+            )
 
         extract_results, validator_results = cls.run_extract_and_assert_for_debug(
             extract_variables=extract_variables,

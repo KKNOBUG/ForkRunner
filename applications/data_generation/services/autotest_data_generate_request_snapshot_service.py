@@ -13,6 +13,7 @@ from applications.data_generation.services.autotest_data_generate_service import
     flatten_xml_body_fields,
 )
 from applications.autotest.services.autotest_data_source_service import DataSourceService
+from applications.autotest.services.autotest_runtime.raw_text import raw_variable_fields
 from core.exceptions import ParameterException
 from enums import AutoTestCaseType, AutoTestReqArgsType, AutoTestStepType
 
@@ -74,8 +75,10 @@ def build_request_body_snapshot(step: Any) -> Dict[str, Any]:
         snapshot = flatten_xml_body_fields(
             getattr(step, "request_text", None) or ""
         )
+    elif request_type == AutoTestReqArgsType.RAW.value:
+        snapshot = raw_variable_fields(step.request_text or "")
     else:
-        raise ParameterException(message="测试数据生成目前只支持JSON或XML请求报文")
+        raise ParameterException(message="测试数据生成目前只支持JSON、XML或RAW请求报文")
 
     if not snapshot:
         raise ParameterException(
