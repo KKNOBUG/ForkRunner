@@ -1379,7 +1379,8 @@ class CaseExcelService:
                             if row["key"] in RELAY_VARIABLES:
                                 variables.setdefault(row["key"], row)
                     for key in RELAY_VARIABLES:
-                        variables.setdefault(key, {"key": key, "value": "", "desc": ""})
+                        default = "${generate_datetime(fmt=42)}" if key == "timestamp" else ""
+                        variables.setdefault(key, {"key": key, "value": default, "desc": ""})
                     step_payload["defined_variables"] = list(variables.values())
                 if item["existing_case"] is None:
                     new_case = await services.case_curd.create(obj_in={
