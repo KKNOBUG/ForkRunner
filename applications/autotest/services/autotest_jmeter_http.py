@@ -1,0 +1,321 @@
+"""JMeter原生HTTP采样器转换。"""
+import json
+import re
+from typing import Any
+from urllib.parse import parse_qsl, urlsplit
+
+from lxml import etree
+
+from applications.autotest.services.autotest_runtime.protocol_http import encode_http_header_values
+from enums import AutoTestReqArgsType, AutoTestStepType, HTTPMethod
+
+
+# 每项诊断依次记录代码、无报文值的用户提示、是否应跳过本步骤。
+Issue = tuple[str, str, bool]
+VARIABLE_NAME = re.compile(r"[\w.:-]+")
+VARIABLE_REFERENCE = re.compile(r"\$\{([\w.:-]+)\}")
+FUNCTION_REFERENCE = re.compile(r"\$\{(__[A-Za-z0-9_]+)\s*\(")
+SINGLE_JSON_PATH = re.compile(r"\$(?:\.[\w-]+|\[\d+\]|\['[\w.-]+'\])+")
+QUERY_METHODS = {"GET", "DELETE", "OPTIONS"}
+MANAGED_HEADERS = {"content-length", "transfer-encoding"}
+AUTH_HEADERS = {"authorization", "proxy-authorization", "cookie", "x-api-key", "x-auth-token"}
+MAX_URL_LENGTH = 2048
+
+
+def _property(node: etree._Element, name: str, default: str = "") -> str:
+    """读取组件的直接属性。
+
+    :param node: 组件元素
+    :param name: 属性名称
+    :param default: 属性缺失时的值
+    :return: 属性文本
+    """
+    return node.findtext(f"*[@name='{name}']", default)
+
+
+def _settings(elements: list[etree._Element]) -> dict[str, str]:
+    """按作用域合并采样器的非空属性。
+
+    :param elements: 从外到内排列的默认配置与采样器
+    :return: 生效的属性名和值
+    """
+    return {prop.get("name"): prop.text for element in elements for prop in element
+            if prop.tag in ("boolProp", "stringProp", "intProp", "longProp") and prop.text}
+
+
+def _expand_url_part(source: str, variables: dict[str, str]) -> str | None:
+    """按平台地址长度限制展开静态变量。
+
+    :param source: 地址片段
+    :param variables: 已知静态变量
+    :return: 展开后的片段或超长时的空值
+    """
+    start = 0
+    result = ""
+    for match in VARIABLE_REFERENCE.finditer(source):
+        value = variables.get(match[1], match[0])
+        if len(result) + match.start() - start + len(value) > MAX_URL_LENGTH:
+            return None
+        result += source[start:match.start()] + value
+        start = match.end()
+    if len(result) + len(source) - start > MAX_URL_LENGTH:
+        return None
+    return result + source[start:]
+
+
+def _http_url(settings: dict[str, str], variables: dict[str, str], issues: list[Issue],
+              config_mode: str | None) -> tuple[str, bool]:
+    """用可确定的静态变量合成请求地址。
+
+    :param settings: 采样器的有效属性
+    :param variables: 已知静态变量
+    :param issues: 转换诊断
+    :param config_mode: 指定的平台执行配置
+    :return: 请求地址和原路径是否已含协议
+    """
+    path = _expand_url_part(settings.get("HTTPSampler.path", "/"), variables)
+    full_path = re.match(r"^[a-z][a-z\d+.-]*://", path or "", re.I) is not None
+    parts = [path]
+    host = settings.get("HTTPSampler.domain", "")
+    if not full_path and path is not None:
+        parts = ["" if path.startswith("/") else "/", path]
+        if host:
+            port = _expand_url_part(settings.get("HTTPSampler.port", ""), variables)
+            parts = [_expand_url_part(settings.get("HTTPSampler.protocol", "http"), variables), "://",
+                     _expand_url_part(host, variables), *([":", port] if port != "" and port != "0" else []), *parts]
+    if None in parts or sum(len(part) for part in parts) > MAX_URL_LENGTH:
+        issues.append(("HTTP_URL_TOO_LONG", "原地址超过平台长度限制，请重新配置请求地址。", True))
+        return "", full_path
+    url = "".join(parts)
+    if "${" in url.partition("?")[0]:
+        issues.append(("DYNAMIC_URL", "地址含运行时变量或JMeter函数，请配置目标地址后启用。", True))
+    elif not full_path and not host:
+        if not config_mode:
+            issues.append(("RELATIVE_URL", "相对地址缺少目标应用执行配置，请配置后启用。", True))
+    else:
+        try:
+            parsed = urlsplit(url)
+            valid = (parsed.scheme in {"http", "https"} and bool(parsed.hostname)
+                     and not parsed.username and not parsed.password and parsed.port != 0)
+        except ValueError:
+            valid = False
+        if not valid:
+            issues.append(("INVALID_HTTP_URL", "目标地址的协议、主机、端口或认证信息需要人工配置。", True))
+    return url, full_path
+
+
+def _headers(scope: list[etree._Element], issues: list[Issue]) -> list[dict[str, str]]:
+    """按作用域合并请求头并标记平台无法发送的请求头。
+
+    :param scope: 请求生效的配置
+    :param issues: 转换诊断
+    :return: 平台请求头列表
+    """
+    headers = {}
+    for manager in scope:
+        if manager.tag != "HeaderManager":
+            continue
+        local_names = set()
+        for header in manager.findall("collectionProp/elementProp"):
+            if header.get("enabled") == "false":
+                continue
+            name = _property(header, "Header.name")
+            key = name.lower()
+            value = _property(header, "Header.value")
+            if key in MANAGED_HEADERS:
+                issues.append(("HTTP_FRAMING_HEADER", "正文长度与传输分帧由平台客户端重新计算。", False))
+                continue
+            if key in local_names or not re.fullmatch(r"[!#$%&'*+.^_`|~\w-]+", name, re.ASCII):
+                issues.append(("HTTP_HEADER_KEY", "请求头含重复名称或不支持的名称，请核对后启用。", True))
+            if "\r" in value or "\n" in value:
+                issues.append(("HTTP_HEADER_VALUE", "请求头值含换行，请核对后启用。", True))
+            local_names.add(key)
+            headers[key] = {"key": name, "value": value, "desc": ""}
+    for key, row in headers.items():
+        literal = VARIABLE_REFERENCE.sub("", row["value"])
+        if encode_http_header_values({"value": literal})["value"] != literal:
+            issues.append(("HTTP_HEADER_ENCODING", f"请求头[{row['key']}]含平台会进行百分号编码的字符，请核对实际取值。",
+                           key in AUTH_HEADERS))
+    return list(headers.values())
+
+
+def _request_arguments(step: dict[str, Any], elements: list[etree._Element], settings: dict[str, str],
+                       full_path: bool, issues: list[Issue]) -> None:
+    """转换原始正文以及查询和表单参数。
+
+    :param step: 待填写的HTTP步骤
+    :param elements: 有效默认配置与采样器
+    :param settings: 采样器的有效属性
+    :param full_path: 采样器路径是否为完整地址
+    :param issues: 转换诊断
+    :return: 无
+    """
+    args = [arg for element in reversed(elements) for arg in element.findall(
+        "elementProp[@name='HTTPsampler.Arguments']/collectionProp/elementProp") if arg.get("enabled") != "false"]
+    rows = [{"key": _property(arg, "Argument.name"), "value": _property(arg, "Argument.value"), "desc": ""}
+            for arg in args]
+    method = step.get("request_method")
+    query: list[tuple[str, str]] = []
+    # 引擎传给httpx的params即使是空字典也会覆盖URL中的查询串。
+    url, has_query, query_text = step["request_url"].partition("?")
+    if has_query:
+        query = parse_qsl(query_text.split("#", 1)[0], keep_blank_values=True)
+        step["request_url"] = url
+        if "%" in query_text or "+" in query_text or any("=" not in part for part in query_text.split("&")):
+            issues.append(("QUERY_ENCODING", "地址中的查询参数将重新编码，请核对编码及签名。", False))
+    body_raw = settings.get("HTTPSampler.postBodyRaw") == "true"
+    if rows and method in QUERY_METHODS:
+        if full_path:
+            issues.append(("ABSOLUTE_PATH_ARGUMENTS", "JMeter完整路径已自带地址，独立查询参数未追加。", False))
+        else:
+            query.extend((row["key"], row["value"]) for row in rows)
+        if body_raw:
+            issues.append(("HTTP_METHOD_BODY", "此方法的原始正文与查询参数行为需人工确认。", True))
+    elif rows and method in {"HEAD", "TRACE", "CONNECT"}:
+        issues.append(("HTTP_METHOD_BODY", "原方法使用独立参数，平台请求方法与载荷需要人工确认。", True))
+    elif rows and (body_raw or all(not row["key"] for row in rows)):
+        # RAW保留换行、前导零和模板原文，交给平台运行期解析变量。
+        step.update(request_args_type=AutoTestReqArgsType.RAW.value,
+                    request_text="".join(row["value"] for row in rows))
+        if any(_property(arg, "HTTPArgument.always_encode") == "true" for arg in args):
+            issues.append(("RAW_ARGUMENT_ENCODING", "原始正文分段要求URL编码，请核对实际发送内容。", True))
+    elif rows:
+        step.update(request_args_type=AutoTestReqArgsType.X_WWW_FORM_URLENCODED.value,
+                    request_form_urlencoded=rows)
+        if method != "POST":
+            issues.append(("HTTP_METHOD_FORM", "此方法的具名请求参数需要核对正文格式。", True))
+    if query:
+        step["request_params"] = [{"key": key, "value": value, "desc": ""} for key, value in query]
+        if step["request_args_type"] == AutoTestReqArgsType.NONE.value:
+            step["request_args_type"] = AutoTestReqArgsType.PARAMS.value
+    for pairs in (step.get("request_params", []), step.get("request_form_urlencoded", [])):
+        keys = [row["key"] for row in pairs]
+        if any(not key or "${" in key for key in keys) or len(set(keys)) != len(keys):
+            issues.append(("HTTP_ARGUMENT_KEYS", "参数含空键、动态键或重复键，请核对后启用。", True))
+    if not body_raw and any(_property(arg, "HTTPArgument.always_encode") == "false" or
+                            _property(arg, "Argument.metadata", "=") != "=" for arg in args):
+        issues.append(("HTTP_ARGUMENT_ENCODING", "JMeter参数的原始编码或分隔符无法直接保留。", True))
+
+
+def _sampler_options(elements: list[etree._Element], settings: dict[str, str], issues: list[Issue]) -> None:
+    """记录影响采样器传输行为的配置。
+
+    :param elements: 有效默认配置与采样器
+    :param settings: 采样器有效属性
+    :param issues: 转换诊断
+    :return: 无
+    """
+    files = any(element.find("elementProp[@name='HTTPsampler.Files']/collectionProp/elementProp") is not None
+                for element in elements)
+    if files or settings.get("HTTPSampler.FILE_NAME") or settings.get("HTTPSampler.DO_MULTIPART_POST") == "true":
+        issues.append(("HTTP_MULTIPART", "文件附件或Multipart编码需要在平台重新配置。", True))
+    if any(settings.get(f"HTTPSampler.{field}") for field in ("proxyHost", "proxyPort", "proxyUser", "proxyPass", "ipSource")):
+        issues.append(("HTTP_NETWORK_CONFIG", "代理或源网络地址需要重新配置。", True))
+    if settings.get("HTTPSampler.contentEncoding", "utf-8").lower() not in ("utf-8", "utf8"):
+        issues.append(("HTTP_CHARSET", "原正文使用其他字符编码，请核对平台发送内容。", True))
+    if any(settings.get(f"HTTPSampler.{key}") == "true" for key in ("follow_redirects", "auto_redirects")):
+        issues.append(("HTTP_REDIRECTS", "原采样器启用了重定向，平台将返回首个响应。", False))
+    if settings.get("HTTPSampler.image_parser") == "true":
+        issues.append(("HTTP_EMBEDDED_RESOURCES", "页面嵌入资源的额外请求未迁移。", False))
+    if any(settings.get(f"HTTPSampler.{field}", "0") != "0" for field in ("connect_timeout", "response_timeout")):
+        issues.append(("HTTP_TIMEOUT", "自定义连接或响应超时未迁移，执行时使用平台配置。", False))
+
+
+def _response_rules(scope: list[etree._Element], step: dict[str, Any], issues: list[Issue]) -> set[str]:
+    """转换能由原生响应规则表达的JSON提取与断言。
+
+    :param scope: 各层生效的组件
+    :param step: 待填写的HTTP步骤
+    :param issues: 转换诊断
+    :return: 已生成提取规则的变量名
+    """
+    produced = set()
+    for component in scope:
+        tag = component.tag
+        if tag == "JSONPostProcessor":
+            name = _property(component, "JSONPostProcessor.referenceNames")
+            path = _property(component, "JSONPostProcessor.jsonPathExprs")
+            if (not VARIABLE_NAME.fullmatch(name) or len(name) > 256 or not SINGLE_JSON_PATH.fullmatch(path)
+                    or len(path) > 4096 or _property(component, "JSONPostProcessor.match_numbers", "0") not in ("0", "1")
+                    or _property(component, "JSONPostProcessor.defaultValues")
+                    or _property(component, "JSONPostProcessor.compute_concat") == "true"
+                    or _property(component, "Sample.scope", "parent") not in ("", "parent")):
+                issues.append(("JSON_EXTRACTOR_UNSUPPORTED", "JSON提取规则含多匹配、默认值或其他未适配选项，后续依赖需补配。", False))
+                continue
+            step.setdefault("extract_variables", []).append(dict(name=name, source="Response Json", scope="SOME", expr=path))
+            produced.add(name)
+        elif tag == "JSONPathAssertion":
+            path = _property(component, "JSON_PATH")
+            expected = _property(component, "EXPECTED_VALUE")
+            # JMeter非正则模式读取JSON期望值，原生等于会归一化数字和布尔值，只映射普通文本。
+            if expected.startswith('"'):
+                try:
+                    expected = json.loads(expected)
+                except json.JSONDecodeError:
+                    expected = ""
+            literal = bool(re.fullmatch(r"[\w -]+", expected) and re.search(r"[^\d .-]", expected)
+                           and expected.lower() not in {"null", "true", "false"})
+            if (SINGLE_JSON_PATH.fullmatch(path) and len(path) <= 4096 and literal
+                    and _property(component, "JSONVALIDATION") == "true"
+                    and all(_property(component, flag, "false") == "false" for flag in ("EXPECT_NULL", "INVERT"))
+                    and _property(component, "ISREGEX", "true") == "false"):
+                step.setdefault("assert_validators", []).append(dict(
+                    name=component.get("testname", "JSON断言")[:256] or "JSON断言",
+                    source="Response Json", expr=path, operation="等于", except_value=expected))
+            else:
+                issues.append(("JSON_ASSERTION_UNSUPPORTED", "原JSON断言的存在性、模式或比较条件需要人工补配。", False))
+        elif (isinstance(tag, str) and tag != "HeaderManager"
+              and tag.endswith(("Assertion", "Extractor", "PostProcessor", "Timer", "PreProcessor", "Manager"))):
+            skip = tag.endswith(("PreProcessor", "Manager")) or tag in {"JSR223PostProcessor", "BeanShellPostProcessor"}
+            issues.append(("HTTP_SCOPE_UNSUPPORTED", f"请求作用域内的{tag}暂未转换，请核对其影响。", skip))
+        elif tag in {"CSVDataSet", "CounterConfig"}:
+            issues.append(("RUNTIME_SOURCE", f"{tag}的运行时变量来源需要在平台补配。", False))
+    return produced
+
+
+def convert_http(node: etree._Element, scope: list[etree._Element], variables: dict[str, str],
+                 available_names: set[str], project_id: int, config_mode: str | None
+                 ) -> tuple[dict[str, Any], list[Issue], set[str]]:
+    """将JMeter采样器及生效配置转换为平台HTTP步骤。
+
+    :param node: 启用的HTTP采样器
+    :param scope: 从外到内生效的配置及采样器子组件
+    :param variables: 已知当前值的静态变量
+    :param available_names: 当前控制路径已提供的变量名
+    :param project_id: 请求所属应用
+    :param config_mode: 应用执行配置
+    :return: 平台步骤字段、转换诊断、可供后续步骤引用的提取变量名
+    """
+    issues: list[Issue] = []
+    defaults = [element for element in scope if element.tag == "ConfigTestElement" and (
+        element.get("guiclass") == "HttpDefaultsGui" or any(
+            p.get("name", "").startswith("HTTPSampler.") for p in element))]
+    elements = [*defaults, node]
+    settings = _settings(elements)
+    url, full_path = _http_url(settings, variables, issues, config_mode)
+    step: dict[str, Any] = dict(step_type=AutoTestStepType.HTTP.value,
+                                step_name=node.get("testname", "")[:255] or "HTTP请求",
+                                request_project_id=project_id, request_url=url, request_config_mode=config_mode,
+                                request_args_type=AutoTestReqArgsType.NONE.value, request_header=_headers(scope, issues))
+    method = settings.get("HTTPSampler.method", "GET").upper()
+    if method in HTTPMethod:
+        step["request_method"] = method
+    else:
+        issues.append(("HTTP_METHOD", "原请求方法暂不支持，请选择请求方法后启用。", True))
+    _request_arguments(step, elements, settings, full_path, issues)
+    _sampler_options(elements, settings, issues)
+    names = available_names | variables.keys()
+    templates = [step.get("request_text", "")]
+    for field in ("request_header", "request_params", "request_form_urlencoded"):
+        templates.extend(row["value"] for row in step.get(field, []))
+    for template in templates:
+        if "${" in VARIABLE_REFERENCE.sub("", template):
+            functions = "、".join(sorted(set(FUNCTION_REFERENCE.findall(template))))
+            expression = f"JMeter函数[{functions}]" if functions else "JMeter表达式"
+            issues.append(("JMETER_EXPRESSION", f"请求含未转换的{expression}，请补配后启用。", True))
+        for missing in sorted(set(VARIABLE_REFERENCE.findall(template)) - names):
+            issues.append(("VARIABLE_SOURCE_MISSING", f"请求变量[{missing}]缺少可用来源，请补配后启用。", True))
+    produced = _response_rules(scope, step, issues)
+    issues = list(dict.fromkeys(issues))
+    step["step_is_skipped"] = any(skip for _, _, skip in issues)
+    return step, issues, set() if step["step_is_skipped"] else produced

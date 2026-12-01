@@ -283,6 +283,10 @@ async def logging_middleware(request: Request, call_next):
                 _response = {}
                 masked_response_body = NON_JSON_CONTENT
             else:
+                # 导入预览的报文和请求头可能含业务凭据，按视图提供的摘要落审计。
+                audit_data = getattr(request.state, "audit_response_data", None)
+                if audit_data is not None:
+                    _response["data"] = audit_data
                 masked_response_body = orjson.dumps(_mask_sensitive(_response)).decode()
             audit_log["response_code"] = _response.get("code", "") if isinstance(_response, dict) else ""
             response_message = _response.get("message", "") if isinstance(_response, dict) else ""
