@@ -13,6 +13,7 @@ from pydantic import ValidationError
 from applications.autotest.dependencies import AutoTestServices
 from applications.autotest.schemas.autotest_step_schema import AutoTestStepTreeUpdateList
 from applications.autotest.services.autotest_jmeter_controls import convert_controller
+from applications.autotest.services.autotest_jmeter_functions import parse_jmeter_template
 from applications.autotest.services.autotest_jmeter_http import convert_http
 from applications.autotest.services.autotest_scope_guard import load_readable_project
 from core.exceptions import ParameterException
@@ -76,18 +77,32 @@ def _written_names(node: etree._Element) -> set[str] | None:
     :return: 写入名称集合，任意代码以及未知列名使用None表示写入范围未知
     """
     kind = _kind(node)
+    # 用户定义变量统一在计划启动时初始化，回写在收集初值时处理。
+    if kind in {"TestPlan", "Arguments"}:
+        return set()
     if kind.startswith(("JSR223", "BeanShell")) or kind == "UserParameters":
         return None
+    names: set[str] = set()
     if kind == "CounterConfig":
         key = _property(node, "CounterConfig.name")
-        return {key} if key and "${" not in key else None
-    if kind not in _CONTROLLERS and any("${__groovy(" in (prop.text or "") or "${__BeanShell(" in (prop.text or "")
-                                        for prop in node.iter()):
-        return None
-    if kind == "CSVDataSet":
+        if not key or "${" in key:
+            return None
+        names.add(key)
+    elif kind == "CSVDataSet":
         columns = _property(node, "variableNames")
-        return set(columns.split(",")) if columns and "${" not in columns else None
-    names: set[str] = set()
+        if not columns or "${" in columns:
+            return None
+        names.update(columns.split(","))
+    for prop in node.iter():
+        value = prop.text or ""
+        if "${__" not in value:
+            continue
+        if kind not in _CONTROLLERS and ("${__groovy(" in value or "${__BeanShell(" in value):
+            return None
+        writes = parse_jmeter_template(value).writes
+        if writes is None:
+            return None
+        names.update(writes)
     for prop in node:
         name = prop.get("name", "").lower()
         if name.endswith((".refname", ".reference", ".referencenames", ".returnval", ".variablename")):
@@ -139,6 +154,7 @@ class _Preview:
         self.path_bytes = 0
         self.scope_work = 0
         self.initial: dict[str, str] = {}
+        self.function_variable_chars: dict[str, str] = {}
         self.reserved: set[str] = set()
         self.stable: dict[str, str] = {}
         self.error_policy = ""
@@ -211,7 +227,7 @@ class _Preview:
         return result
 
     def load_variables(self, plan: _Component) -> None:
-        """收集测试计划启动时生效的静态用户变量。
+        """收集测试计划启动时生效的用户变量及其初始化表达式。
 
         :param plan: 测试计划
         :return: 无
@@ -229,10 +245,26 @@ class _Preview:
                 key = _property(arg, "Argument.name", arg.get("name", ""))
                 value = _property(arg, "Argument.value")
                 self.initial.pop(key, None)
-                if _VARIABLE.fullmatch(key) and "${" not in value:
-                    self.initial[key] = value
+                self.function_variable_chars.pop(key, None)
+                template = parse_jmeter_template(value)
+                if template.writes is None:
+                    self.initial.clear()
+                    self.function_variable_chars.clear()
                 else:
-                    self.issue(item, "VARIABLE_UNRESOLVED", "动态变量名或初值需在平台补充", [])
+                    for target in template.writes:
+                        self.initial.pop(target, None)
+                        self.function_variable_chars.pop(target, None)
+                reason = ""
+                if not _VARIABLE.fullmatch(key) or template.variables:
+                    reason = "动态变量名或依赖其他变量的初值需在平台补充"
+                elif template.unsupported:
+                    reason = "变量初值含未转换的表达式[" + "、".join(template.unsupported) + "]，请在平台补充"
+                if reason:
+                    self.issue(item, "VARIABLE_UNRESOLVED", reason, [])
+                else:
+                    self.initial[key] = template.as_text()
+                    if template.has_functions:
+                        self.function_variable_chars[key] = "".join(set(template.literal + template.output_chars))
         self.reserved.update(self.initial)
         for item in self.all_components:
             for prop in item.node.iter():
@@ -294,7 +326,8 @@ class _Preview:
                 available.difference_update(available.copy() if writes is None else writes)
         static = {key: value for key, value in self.stable.items() if key in available}
         step, notices, produced = convert_http(item.node, [c.node for c in scope], static, available,
-                                               self.project_id, self.mode)
+                                               self.project_id, self.mode,
+                                               function_variable_chars=self.function_variable_chars)
         unknown = [c for c in scope if c.kind not in {"Arguments", "ConfigTestElement", "HeaderManager",
                                                       "CSVDataSet", "CounterConfig"}
                    and not c.kind.endswith(("Assertion", "Extractor", "PostProcessor", "Timer", "PreProcessor", "Manager"))]
@@ -312,8 +345,7 @@ class _Preview:
         for modifier in scope:
             writes = modifier.writes
             available.difference_update(available.copy() if writes is None else writes)
-        if item.writes is None:
-            available.clear()
+        available.difference_update(available.copy() if item.writes is None else item.writes)
         if step["step_is_skipped"]:
             return step, set()
         available.update(produced)
@@ -355,6 +387,7 @@ class _Preview:
         available.intersection_update(local)
         if not native:
             self.summary["unsupported_components"] += 1
+            available.difference_update(available.copy() if item.writes is None else item.writes)
             opaque_expression = any("__groovy(" in (prop.text or "") or "__BeanShell(" in (prop.text or "")
                                     or "__javaScript(" in (prop.text or "") for prop in item.node)
             if opaque_expression or (item.kind not in _CONTROLLERS and not item.kind.endswith("Controller")):
@@ -434,7 +467,9 @@ class _Preview:
             else:
                 writes.update(mutated)
             group_components.extend(component.children)
-        self.stable = {} if opaque else {key: val for key, val in self.initial.items() if key not in writes}
+        # 含函数的初值在每次平台脚本启动时求值；不能当作导入时已知的地址或条件常量。
+        self.stable = {} if opaque else {key: val for key, val in self.initial.items()
+                                         if key not in writes and "${" not in val}
         steps, _ = self.convert_level(group.children, outer, set(self.initial), False)
         refs = self.step_refs(steps)
         if group.kind not in _GROUPS:
@@ -537,6 +572,8 @@ def import_jmeter_preview(content: bytes, case_project: int, case_tags: list[int
         elif not _is_config(item.kind) and item.kind not in _LISTENERS:
             preview.summary["unsupported_components"] += 1
             preview.issue(item, "PLAN_COMPONENT_UNSUPPORTED", "当前导入暂不支持此计划组件", [])
+    if len(preview.scripts) > 1 and any("${" in value for value in preview.initial.values()):
+        preview.issue(plan, "VARIABLE_PER_SCRIPT", "线程组已拆为独立脚本，函数初值在各脚本启动时分别生成", [])
     if not preview.summary["thread_groups"]:
         preview.issue(plan, "NO_THREAD_GROUP", "测试计划中没有可转换的已启用标准线程组", [])
     return dict(scripts=preview.scripts, issues=preview.issues, summary=preview.summary)

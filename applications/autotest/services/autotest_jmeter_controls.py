@@ -7,6 +7,7 @@ from typing import Any
 
 from lxml import etree
 
+from applications.autotest.services.autotest_jmeter_functions import parse_jmeter_template
 from enums import (
     AutoTestAssertionOperation,
     AutoTestBranchType,
@@ -42,6 +43,7 @@ _JS_OPERATIONS = {
     ">": AutoTestAssertionOperation.GREATER_THAN, ">=": AutoTestAssertionOperation.GREATER_OR_EQUAL,
 }
 _LOOP_CONTROLLERS = {"LoopController", "ForeachController", "WhileController"}
+_RANDOM_COUNT = re.compile(r"\$\{__Random\(\s*\+?([0-9]{1,3})\s*,\s*\+?([0-9]{1,3})\s*,?\)\}")
 _MAX_LOOP_ROUNDS = 100
 _MAX_ITERABLE_LENGTH = 512
 _WHILE_LIMIT_MESSAGE = "已转换条件循环，平台最多执行100轮，请确认原循环的结束条件"
@@ -241,7 +243,10 @@ def convert_controller(
         ref = _REFERENCE.fullmatch(count)
         if len(count) > 512:
             return None, "循环次数表达式超过平台字段长度"
-        if ref and ref[1] in available and ref[1] not in variables:
+        random_count = _RANDOM_COUNT.fullmatch(count)
+        if random_count and 1 <= int(random_count[1]) <= int(random_count[2]) <= _MAX_LOOP_ROUNDS:
+            count = parse_jmeter_template(count).converted
+        elif ref and ref[1] in available and ref[1] not in variables:
             message = "已保留动态次数循环，请确认运行时变量为1至100的整数后启用"
         else:
             resolved = variables.get(ref[1], "") if ref else count

@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 import random
+import re
 import string
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta
 from typing import Optional, Literal, Union, List
@@ -9,6 +11,9 @@ from typing import Optional, Literal, Union, List
 from dateutil.relativedelta import relativedelta
 from faker import Faker
 from xpinyin import Pinyin
+
+
+MAX_RANDOM_STRING_LENGTH = 4096
 
 
 class GenerateUtils:
@@ -199,6 +204,30 @@ class GenerateUtils:
         """
         return random.randint(min_, max_)
 
+    @staticmethod
+    def generate_literal_text(value: str = "") -> str:
+        """将固定文本作为占位符参与文本拼接并保留原格式。
+
+        :param value: 固定文本片段
+        :return: 原始文本
+        """
+        return value
+
+    @staticmethod
+    def generate_random_string(length: int = 10, alphabet: str = string.digits) -> str:
+        """按指定字符集独立抽取每个字符并保持目标长度。
+
+        :param length: 输出字符数
+        :param alphabet: 候选字符，重复出现的字符具有相应的抽取权重
+        :return: 含指定数量字符的随机文本
+        :raises ValueError: 长度超过范围或字符集为空
+        """
+        if type(length) is not int or not 0 <= length <= MAX_RANDOM_STRING_LENGTH:
+            raise ValueError(f"随机文本长度须为0至{MAX_RANDOM_STRING_LENGTH}的整数")
+        if not isinstance(alphabet, str) or not alphabet:
+            raise ValueError("随机文本的候选字符集不能为空")
+        return "".join(random.choices(alphabet, k=length))
+
     @classmethod
     def generate_random_float(cls, min_: float = 1, max_: float = 100, num_: int = 2) -> float:
         """
@@ -301,6 +330,31 @@ class GenerateUtils:
                 ).encode("utf-8").decode("unicode_escape")
 
         return current_datetime
+
+    @staticmethod
+    def generate_datetime_milliseconds(fmt: str = "%Y%m%d%H%M%S%f") -> str:
+        """按指定格式输出本地日期时间并将小数秒保留到三位。
+
+        :param fmt: 日期时间格式，%f输出三位毫秒，%%输出字面百分号
+        :return: 格式化后的本地日期时间
+        """
+        now = datetime.now()
+        milliseconds = f"{now.microsecond // 1000:03d}"
+        # 一次匹配整对百分号，可区分字面量%%f与毫秒字段%f。
+        pattern = re.sub(r"%%|%f", lambda match: milliseconds if match[0] == "%f" else "%%", fmt)
+        return now.strftime(pattern)
+
+    @staticmethod
+    def generate_epoch_milliseconds(divisor: int = 1) -> int:
+        """获取按指定除数整除后的Unix毫秒时间戳。
+
+        :param divisor: 毫秒数的正整数除数
+        :return: 自Unix纪元起的毫秒数整除指定数值后的整数
+        :raises ValueError: 除数不是正整数
+        """
+        if type(divisor) is not int or divisor <= 0:
+            raise ValueError("毫秒时间戳的除数须为正整数")
+        return time.time_ns() // 1_000_000 // divisor
 
     def generate_pinyin(self, chars: str = "你好", splitter: str = "", convert: Literal["lower", "upper", "capitalize"] = "lower"):
         """

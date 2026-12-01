@@ -2,10 +2,11 @@
 import json
 import re
 from typing import Any
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, quote, unquote_plus, urlsplit
 
 from lxml import etree
 
+from applications.autotest.services.autotest_jmeter_functions import parse_jmeter_template
 from applications.autotest.services.autotest_runtime.protocol_http import encode_http_header_values
 from enums import AutoTestReqArgsType, AutoTestStepType, HTTPMethod
 
@@ -14,7 +15,7 @@ from enums import AutoTestReqArgsType, AutoTestStepType, HTTPMethod
 Issue = tuple[str, str, bool]
 VARIABLE_NAME = re.compile(r"[\w.:-]+")
 VARIABLE_REFERENCE = re.compile(r"\$\{([\w.:-]+)\}")
-FUNCTION_REFERENCE = re.compile(r"\$\{(__[A-Za-z0-9_]+)\s*\(")
+QUERY_PLACEHOLDER = re.compile(r"\$\{[^{}]*}")
 SINGLE_JSON_PATH = re.compile(r"\$(?:\.[\w-]+|\[\d+\]|\['[\w.-]+'\])+")
 QUERY_METHODS = {"GET", "DELETE", "OPTIONS"}
 MANAGED_HEADERS = {"content-length", "transfer-encoding"}
@@ -53,7 +54,10 @@ def _expand_url_part(source: str, variables: dict[str, str]) -> str | None:
     start = 0
     result = ""
     for match in VARIABLE_REFERENCE.finditer(source):
-        value = variables.get(match[1], match[0])
+        name = match[1]
+        value = variables.get(name, match[0])
+        if name.startswith("__") and name not in parse_jmeter_template(match[0]).variables:
+            value = match[0]
         if len(result) + match.start() - start + len(value) > MAX_URL_LENGTH:
             return None
         result += source[start:match.start()] + value
@@ -64,16 +68,28 @@ def _expand_url_part(source: str, variables: dict[str, str]) -> str | None:
 
 
 def _http_url(settings: dict[str, str], variables: dict[str, str], issues: list[Issue],
-              config_mode: str | None) -> tuple[str, bool]:
+              config_mode: str | None, function_variable_chars: dict[str, str]) -> tuple[str, bool]:
     """用可确定的静态变量合成请求地址。
 
     :param settings: 采样器的有效属性
     :param variables: 已知静态变量
     :param issues: 转换诊断
     :param config_mode: 指定的平台执行配置
+    :param function_variable_chars: 函数初值可能生成的字符
     :return: 请求地址和原路径是否已含协议
     """
-    path = _expand_url_part(settings.get("HTTPSampler.path", "/"), variables)
+    source_path, separator, query = settings.get("HTTPSampler.path", "/").partition("?")
+    path = _expand_url_part(source_path, variables)
+    if path is not None and separator:
+        # 合法模板里的静态变量可以展开，未适配函数的嵌套参数保留原文供核对。
+        query_template = parse_jmeter_template(query)
+        if not query_template.unsupported:
+            query = _expand_url_part(query, variables)
+        output_chars = query_template.output_chars + "".join(function_variable_chars.get(key, "")
+                                                            for key in query_template.variables)
+        if any(char in output_chars for char in "&#+%"):
+            issues.append(("QUERY_FUNCTION_ENCODING", "查询串函数可能生成分隔符或转义字符，请核对编码后启用。", True))
+        path = path + separator + query if query is not None else None
     full_path = re.match(r"^[a-z][a-z\d+.-]*://", path or "", re.I) is not None
     parts = [path]
     host = settings.get("HTTPSampler.domain", "")
@@ -131,11 +147,6 @@ def _headers(scope: list[etree._Element], issues: list[Issue]) -> list[dict[str,
                 issues.append(("HTTP_HEADER_VALUE", "请求头值含换行，请核对后启用。", True))
             local_names.add(key)
             headers[key] = {"key": name, "value": value, "desc": ""}
-    for key, row in headers.items():
-        literal = VARIABLE_REFERENCE.sub("", row["value"])
-        if encode_http_header_values({"value": literal})["value"] != literal:
-            issues.append(("HTTP_HEADER_ENCODING", f"请求头[{row['key']}]含平台会进行百分号编码的字符，请核对实际取值。",
-                           key in AUTH_HEADERS))
     return list(headers.values())
 
 
@@ -159,7 +170,11 @@ def _request_arguments(step: dict[str, Any], elements: list[etree._Element], set
     # 引擎传给httpx的params即使是空字典也会覆盖URL中的查询串。
     url, has_query, query_text = step["request_url"].partition("?")
     if has_query:
-        query = parse_qsl(query_text.split("#", 1)[0], keep_blank_values=True)
+        # 先保护表达式自身的字符，再解码查询串，以免改变函数参数中的加号、百分号等字面量。
+        encoded = QUERY_PLACEHOLDER.sub(lambda match: quote(match[0], safe=""), query_text)
+        query = parse_qsl(encoded.split("#", 1)[0], keep_blank_values=True)
+        if "${" in unquote_plus(QUERY_PLACEHOLDER.sub("", query_text)):
+            issues.append(("QUERY_EXPRESSION_ENCODING", "查询串包含编码的占位符或嵌套表达式，请核对后启用。", True))
         step["request_url"] = url
         if "%" in query_text or "+" in query_text or any("=" not in part for part in query_text.split("&")):
             issues.append(("QUERY_ENCODING", "地址中的查询参数将重新编码，请核对编码及签名。", False))
@@ -273,8 +288,35 @@ def _response_rules(scope: list[etree._Element], step: dict[str, Any], issues: l
     return produced
 
 
+def _request_value(source: str, available_names: set[str], issues: list[Issue], function_variable_chars: dict[str, str], *,
+                   raw: bool = False, header: str = "") -> str:
+    """转换平台会在发送时求值的JMeter请求字段。
+
+    :param source: 原始字段值
+    :param available_names: 当前路径可用的变量
+    :param issues: 转换诊断
+    :param function_variable_chars: 函数初值可能生成的字符
+    :param raw: 是否按原始正文逐段插值
+    :param header: 所属请求头名称
+    :return: 包含平台函数及原变量引用的字段值
+    """
+    template = parse_jmeter_template(source)
+    if template.unsupported:
+        issues.append(("JMETER_EXPRESSION", "请求含未转换的表达式[" + "、".join(template.unsupported) + "]，请补配后启用。", True))
+    for missing in sorted(template.variables - available_names):
+        issues.append(("VARIABLE_SOURCE_MISSING", f"请求变量[{missing}]缺少可用来源，请补配后启用。", True))
+    if header:
+        chars = template.literal + template.output_chars + "".join(function_variable_chars.get(key, "")
+                                                                  for key in template.variables)
+        if encode_http_header_values({"v": chars})["v"] != chars:
+            issues.append(("HTTP_HEADER_ENCODING", f"请求头[{header}]含平台会进行百分号编码的字符，请核对实际取值。",
+                           header.lower() in AUTH_HEADERS))
+    return template.converted if raw else template.as_text()
+
+
 def convert_http(node: etree._Element, scope: list[etree._Element], variables: dict[str, str],
-                 available_names: set[str], project_id: int, config_mode: str | None
+                 available_names: set[str], project_id: int, config_mode: str | None, *,
+                 function_variable_chars: dict[str, str] | None = None
                  ) -> tuple[dict[str, Any], list[Issue], set[str]]:
     """将JMeter采样器及生效配置转换为平台HTTP步骤。
 
@@ -284,15 +326,17 @@ def convert_http(node: etree._Element, scope: list[etree._Element], variables: d
     :param available_names: 当前控制路径已提供的变量名
     :param project_id: 请求所属应用
     :param config_mode: 应用执行配置
+    :param function_variable_chars: 函数初值可能生成的字符
     :return: 平台步骤字段、转换诊断、可供后续步骤引用的提取变量名
     """
     issues: list[Issue] = []
+    function_variable_chars = function_variable_chars or {}
     defaults = [element for element in scope if element.tag == "ConfigTestElement" and (
         element.get("guiclass") == "HttpDefaultsGui" or any(
             p.get("name", "").startswith("HTTPSampler.") for p in element))]
     elements = [*defaults, node]
     settings = _settings(elements)
-    url, full_path = _http_url(settings, variables, issues, config_mode)
+    url, full_path = _http_url(settings, variables, issues, config_mode, function_variable_chars)
     step: dict[str, Any] = dict(step_type=AutoTestStepType.HTTP.value,
                                 step_name=node.get("testname", "")[:255] or "HTTP请求",
                                 request_project_id=project_id, request_url=url, request_config_mode=config_mode,
@@ -305,16 +349,12 @@ def convert_http(node: etree._Element, scope: list[etree._Element], variables: d
     _request_arguments(step, elements, settings, full_path, issues)
     _sampler_options(elements, settings, issues)
     names = available_names | variables.keys()
-    templates = [step.get("request_text", "")]
+    if "request_text" in step:
+        step["request_text"] = _request_value(step["request_text"], names, issues, function_variable_chars, raw=True)
     for field in ("request_header", "request_params", "request_form_urlencoded"):
-        templates.extend(row["value"] for row in step.get(field, []))
-    for template in templates:
-        if "${" in VARIABLE_REFERENCE.sub("", template):
-            functions = "、".join(sorted(set(FUNCTION_REFERENCE.findall(template))))
-            expression = f"JMeter函数[{functions}]" if functions else "JMeter表达式"
-            issues.append(("JMETER_EXPRESSION", f"请求含未转换的{expression}，请补配后启用。", True))
-        for missing in sorted(set(VARIABLE_REFERENCE.findall(template)) - names):
-            issues.append(("VARIABLE_SOURCE_MISSING", f"请求变量[{missing}]缺少可用来源，请补配后启用。", True))
+        for row in step.get(field, []):
+            row["value"] = _request_value(row["value"], names, issues, function_variable_chars,
+                                          header=row["key"] if field == "request_header" else "")
     produced = _response_rules(scope, step, issues)
     issues = list(dict.fromkeys(issues))
     step["step_is_skipped"] = any(skip for _, _, skip in issues)
