@@ -163,6 +163,20 @@ class JmeterImportTest(unittest.TestCase):
         self.assertEqual(step.loop_iterable, '["B","C"]')
         self.assertFalse(step.children[0].step_is_skipped)
 
+    def test_non_resetting_inner_loop(self) -> None:
+        """验证嵌套循环耗尽后不再重置时的转换提示。
+
+        :return: 无
+        """
+        outer = '<LoopController><intProp name="LoopController.loops">3</intProp></LoopController>'
+        inner = """<LoopController><intProp name="LoopController.loops">2</intProp>
+            <boolProp name="LoopController.continue_forever">false</boolProp></LoopController>"""
+        result = preview(f"{outer}<hashTree>{inner}<hashTree>{http('内部请求')}</hashTree></hashTree>")
+        self.assertEqual(result.scripts[0].steps[0].loop_maximums, "3")
+        retained = result.scripts[0].steps[0].children[0]
+        self.assertEqual(retained.step_type, "HTTP请求")
+        self.assertTrue(retained.step_is_skipped)
+
     def test_custom_thread_group_and_finite_loop_limits(self) -> None:
         """验证未知线程组与超限循环均保留请求并提示跳过。
 

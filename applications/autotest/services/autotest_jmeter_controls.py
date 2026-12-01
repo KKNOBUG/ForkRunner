@@ -232,6 +232,11 @@ def convert_controller(
 
     message = ""
     if kind == "LoopController":
+        # hashTree前一个元素是所属控制器，非重置的内部循环耗尽后无法按平台规则再次进入。
+        if props.get("LoopController.continue_forever", "true").lower() != "true":
+            owners = (tree.getprevious() for tree in node.iterancestors("hashTree"))
+            if any(owner is not None and (owner.get("testclass") or owner.tag) in _LOOP_CONTROLLERS for owner in owners):
+                return None, "内部循环结束后的重置行为与平台不同，请确认再次进入时应执行的次数"
         count = props.get("LoopController.loops", "")
         ref = _REFERENCE.fullmatch(count)
         if len(count) > 512:
