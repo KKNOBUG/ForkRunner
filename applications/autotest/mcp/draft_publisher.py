@@ -1,0 +1,363 @@
+"""通过平台原生事务发布已确认的脚本草稿。"""
+
+from contextlib import nullcontext
+from typing import Any
+
+from tortoise.exceptions import IntegrityError
+from tortoise.transactions import in_transaction
+
+from applications.autotest.models.autotest_env_config_model import AutoTestEnvConfigModel
+from applications.autotest.services.autotest_scope_guard import assert_cases_readable
+from applications.autotest.schemas.autotest_step_schema import AutoTestStepTreeUpdateItem
+from applications.autotest.services.autotest_tool_service import AutoTestToolService
+from enums import ResourceTag
+from services import get_current_username
+
+from .draft_compile import binding_name, compile_draft, evaluate
+from .draft_copy import definition_digest
+from .draft_rules import digest, step_entries
+from .draft_schema import Save
+from .draft_matrix import compile_matrices, save_matrices
+from .mysql_store import MySQLStore
+from .drafts import acquire, get_draft, release
+from .errors import ToolError
+
+
+async def asset_map(services: Any, draft: dict, scope: Any) -> dict[int, dict]:
+    """批量读取本次发布所引用的平台注册HTTP接口。
+
+    :param services: 平台服务
+    :param draft: 草稿
+    :param scope: 当前操作的数据权限
+    :return: 公共接口到原生HTTP根节点的映射
+    """
+    ids = {s["asset_case_id"] for _, s, _ in step_entries(draft["scripts"]) if s.get("asset_case_id")}
+    if not ids:
+        return {}
+    cases = (
+        await services.case_curd.model.filter(id__in=ids, case_type="公共接口", state__not=1)
+        .select_for_update()
+        .all()
+    )
+    if {c.id for c in cases} != ids:
+        raise ToolError("NOT_FOUND", "未找到已登记的公共接口")
+    await assert_cases_readable(scope, ids)
+    case_projects = {c.id: c.case_project for c in cases}
+    roots = (
+        await services.step_curd.model.filter(case_id__in=ids, state__not=1)
+        .select_for_update()
+        .values(
+            "id",
+            "case_id",
+            "step_type",
+            "parent_step_id",
+            "request_url",
+            "request_method",
+            "request_project_id",
+            "request_config_mode",
+        )
+    )
+    result = {}
+    for root in roots:
+        if root["case_id"] in result or root["parent_step_id"] or root["step_type"] != "HTTP请求":
+            raise ToolError("VALIDATION_FAILED", "公共接口仅支持唯一的HTTP请求")
+        root["case"] = {"case_type": "公共接口", "case_project": case_projects[root["case_id"]]}
+        result[root["case_id"]] = root
+    if set(result) != ids:
+        raise ToolError("VALIDATION_FAILED", "公共接口没有可执行的HTTP请求")
+    return result
+
+
+async def check_environment(scope: Any, draft: dict, assets: dict[int, dict]) -> None:
+    """批量核验实际运行配置与公共接口所属项目。
+
+    :param scope: 平台资源范围
+    :param draft: 当前草稿
+    :param assets: 公共接口
+    :return: 无
+    """
+    required = {
+        (
+            assets[s["asset_case_id"]]["request_project_id"],
+            s["env_ref"]["env_id"],
+            s["env_ref"]["config_mode"],
+        )
+        for _, s, _ in step_entries(draft["scripts"])
+        if s.get("env_ref") and s.get("asset_case_id")
+    }
+    if not required:
+        return
+    rows = await AutoTestEnvConfigModel.filter(
+        env_bind_id__in={e[1] for e in required}, env_type="APP", env_bind__state__not=1, state__not=1
+    ).values("project_id", "env_bind_id", "config_mode", "created_user", "env_bind__created_user")
+    env_scope = await scope.for_tag(ResourceTag.ENV_CONFIG.value)
+    await env_scope.load_owners([r["created_user"] for r in rows])
+    parent_scope = await scope.for_tag(ResourceTag.ENV.value)
+    await parent_scope.load_owners([r["env_bind__created_user"] for r in rows])
+    readable = {
+        (r["project_id"], r["env_bind_id"], r["config_mode"])
+        for r in rows
+        if env_scope.can_read(r["created_user"]) and parent_scope.can_read(r["env_bind__created_user"])
+    }
+    if not required <= readable:
+        raise ToolError("NOT_FOUND", "未找到可用的公共接口环境绑定")
+
+
+async def publish_native(draft: dict, ctx: Any, services: Any, scope: Any) -> dict:
+    """在单个数据库事务中新增所有用例并回收正式步骤标识。
+
+    :param draft: 当前修订快照
+    :param ctx: 平台授权上下文
+    :param services: 平台资源服务
+    :param scope: 当前发布操作的数据范围
+    :return: 原生发布回执
+    """
+    owner = get_current_username()
+    if not owner or not scope.can_write(owner):
+        raise ToolError("FORBIDDEN", "当前用户没有新增脚本权限")
+    token = digest([ctx.user_id, draft["draft_id"], draft["revision"]])
+    tags = {t for s in draft["scripts"] for t in s.get("tag_ids", [])}
+    cases, models_by_id = [], {}
+    async with in_transaction():
+        assets = await asset_map(services, draft, scope)
+        asset_projects = {
+            p for a in assets.values() for p in (a["request_project_id"], a["case"]["case_project"])
+        }
+        if asset_projects:
+            projects = await services.project_curd.model.filter(id__in=asset_projects, state__not=1).values(
+                "id", "created_user"
+            )
+            project_scope = await scope.for_tag(ResourceTag.PROJECT.value)
+            await project_scope.load_owners([p["created_user"] for p in projects])
+            if {p["id"] for p in projects if project_scope.can_read(p["created_user"])} != asset_projects:
+                raise ToolError("NOT_FOUND", "未找到可读取的公共接口所属应用")
+        await check_environment(scope, draft, assets)
+        if tags:
+            records = await services.tag_curd.get_by_ids(sorted(tags), on_error=True, state__not=1)
+            tag_scope = await scope.for_tag(ResourceTag.TAG.value)
+            await tag_scope.load_owners([t.created_user for t in records])
+            if any(not tag_scope.can_read(t.created_user) for t in records):
+                raise ToolError("NOT_FOUND", "未找到可用的脚本标签")
+            owners = {t.id: t.tag_project for t in records}
+            if any(
+                owners.get(t) != (s.get("project_id") or draft["project_id"])
+                for s in draft["scripts"]
+                for t in s["tag_ids"]
+            ):
+                raise ToolError("VALIDATION_FAILED", "脚本与所选标签所属应用不一致")
+        anchor_code = "MCP" + digest([token, draft["scripts"][0]["script_key"]])[:40].upper()
+        anchor = (
+            await services.case_curd.model.filter(case_code=anchor_code, owner_user=owner)
+            .select_for_update()
+            .first()
+        )
+        committed = (anchor.reserve_2 or {}).get("mcp_publication") if anchor else None
+        if committed:
+            expected = {r["case_code"] for r in committed["cases"]}
+            present = await services.case_curd.model.filter(
+                case_code__in=expected, owner_user=owner, state__not=1
+            ).values_list("case_code", flat=True)
+            if set(present) != expected:
+                raise ToolError("REVIEW_STALE", "此前提交的正式脚本已变化")
+            return committed
+        matrices, matrix_issues = compile_matrices(draft)
+        if matrix_issues:
+            raise ToolError("VALIDATION_FAILED", "场景矩阵无法表达", matrix_issues)
+        trees = compile_draft(draft, assets)
+        for tree in trees:
+            code = "MCP" + digest([token, tree["script_key"]])[:40].upper()
+            models = [AutoTestStepTreeUpdateItem.model_validate(s) for s in tree["steps"]]
+            valid, reason = AutoTestToolService.validate_step_tree_structure(models)
+            if not valid or AutoTestToolService.validate_executor_fields(models):
+                raise ToolError(
+                    "VALIDATION_FAILED",
+                    "步骤结构或请求配置未通过原生校验",
+                    {"script_key": tree["script_key"]},
+                )
+            # 确定性的case_code把数据库提交后丢失回执的重试关联回同一组脚本。
+            case = await services.case_curd.model.filter(case_code=code, owner_user=owner).first()
+            if not case:
+                try:
+                    case = await services.case_curd.create(
+                        {
+                            **tree["case"],
+                            "case_code": code,
+                            "owner_user": owner,
+                            "case_version": 1,
+                            "case_steps": len(tree["numbers"]),
+                        }
+                    )
+                except IntegrityError as exc:
+                    conflict = await services.case_curd.get_by_owner(
+                        case_project=tree["case"]["case_project"],
+                        case_name=tree["case"]["case_name"],
+                        case_type="用户脚本",
+                        owner_user=owner,
+                    )
+                    if conflict:
+                        raise ToolError(
+                            "NAME_CONFLICT",
+                            "新增失败, 同一应用下已存在同名脚本",
+                            {"script_key": tree["script_key"]},
+                        ) from exc
+                    raise
+                stack = list(models)
+                while stack:
+                    model = stack.pop()
+                    model.case_id = case.id
+                    stack.extend(model.children or [])
+                    for branch in model.branch_items or []:
+                        stack.extend(branch.branch_children or [])
+                result = await services.step_curd.batch_update_or_create_steps(models)
+                rows = result["success_detail"]
+                await services.step_curd.assert_step_no_unique(case.id)
+            else:
+                if case.state == 1:
+                    raise ToolError("REVIEW_STALE", "先前发布的脚本已经删除")
+                rows = await services.step_curd.model.filter(case_id=case.id, state__not=1).values(
+                    "id", "step_no", "step_code"
+                )
+            by_number = {r["step_no"]: r for r in rows}
+            if set(by_number) != set(tree["numbers"].values()):
+                raise ToolError("REVIEW_STALE", "先前发布的脚本步骤已经变化")
+            mapping = [
+                {
+                    "step_key": key,
+                    "step_id": by_number[n].get("step_id") or by_number[n]["id"],
+                    "step_code": by_number[n]["step_code"],
+                }
+                for key, n in tree["numbers"].items()
+            ]
+            checksums = await save_matrices(services, case, mapping, matrices, owner)
+            models_by_id[case.id] = case
+            current_tree = await services.step_curd.get_case_tree(case_id=case.id, scope=scope)
+            current_digest = definition_digest(
+                [n.model_dump(mode="json") for n in current_tree.root_steps], case.session_variables
+            )
+            cases.append(
+                {
+                    "script_key": tree["script_key"],
+                    "created_user": case.created_user,
+                    "case_id": case.id,
+                    "case_code": case.case_code,
+                    "case_version": case.case_version,
+                    "step_map": mapping,
+                    "native_digest": current_digest,
+                    "matrix_digests": checksums,
+                }
+            )
+        result = {
+            "draft_id": draft["draft_id"],
+            "revision": draft["revision"],
+            "publication_id": "pub_" + token[:32],
+            "status": "ready",
+            "cases": cases,
+            "issues": [],
+            "pending_items": [],
+        }
+        # 本地SQLite与原生库不能共享事务；原生锚点保存已提交的不可变回执，可在崩溃重试时重建索引。
+        publication = next(
+            value for kind, _, value in publication_index(draft, result) if kind == "publication"
+        )
+        for entry in publication["cases"]:
+            case = models_by_id[entry["case_id"]]
+            local_bindings = [
+                b
+                for b in publication["bindings"]
+                if b["from"].get("script_key") == entry["script_key"] == b["to"]["script_key"]
+            ]
+            guard = {"cases": [entry], "bindings": local_bindings, "publication_id": result["publication_id"]}
+            case.reserve_2 = {"mcp_published_case": guard}
+        models_by_id[cases[0]["case_id"]].reserve_2["mcp_publication"] = result
+        await services.case_curd.model.bulk_update(list(models_by_id.values()), fields=["reserve_2"])
+        return result
+
+
+def publication_index(draft: dict, result: dict) -> list[tuple[str, str, dict]]:
+    """关联原生脚本、环境与本次发布的必需依赖。
+
+    :param draft: 已审阅定义
+    :param result: 包含正式步骤映射的发布回执
+    :return: 待原子提交的索引数据
+    """
+    bindings = [
+        {**b, "variable_name": binding_name(b, draft["scripts"])}
+        for b in draft["bindings"]
+        if b.get("decision", "selected") == "selected"
+    ]
+    envs = {s["step_key"]: s["env_ref"] for _, s, _ in step_entries(draft["scripts"]) if s.get("env_ref")}
+    cases = [
+        {
+            **case,
+            "steps_execute_config": {
+                str(row["step_id"]): {"config_type": "APP", **envs[row["step_key"]]}
+                for row in case["step_map"]
+                if row["step_key"] in envs
+            },
+        }
+        for case in result["cases"]
+    ]
+    publication = {
+        **result,
+        "project_id": draft["project_id"],
+        "mode": draft["mode"],
+        "cases": cases,
+        "inputs": draft["inputs"],
+        "bindings": bindings,
+        "scenarios": draft.get("scenarios", []),
+    }
+    records = []
+    if draft["mode"] == "chain":
+        chain_id = "ch_" + digest([draft["draft_id"], draft["revision"]])[:32]
+        result["chain_id"] = chain_id
+        publication["chain_id"] = chain_id
+        records.append(("chain", chain_id, publication))
+    records.append(("publication", result["publication_id"], publication))
+    for case in cases:
+        records.append(("case_publication", str(case["case_id"]), publication))
+    return records
+
+
+async def publish(ctx: Any, data: Save, services: Any, scope: Any) -> dict:
+    """消费当前用户确认的发布修订。
+
+    :param ctx: 当前用户上下文
+    :param data: 确认请求
+    :param services: 平台服务
+    :param scope: 数据范围
+    :return: 同一修订的唯一回执
+    """
+    for method, path in (
+        ("POST", "/yk/autotest/case/create"),
+        ("POST", "/yk/autotest/step/update_or_create_tree"),
+        ("GET", "/yk/autotest/step/tree"),
+        ("GET", "/yk/autotest/case/get"),
+    ):
+        await ctx.require_route(method, path)
+    draft = await get_draft(ctx, data.draft_id)
+    if draft.get("scenarios") and draft["mode"] != "chain":
+        await ctx.require_route("POST", "/yk/autotest/data_source/create")
+        await ctx.require_route("GET", "/yk/autotest/data_source/get_by_case_step")
+    if draft["revision"] != data.expected_revision or draft.get("review_id") != data.review_id:
+        raise ToolError("REVIEW_STALE", "预览已失效，请读取当前修订")
+    if draft.get("publication"):
+        return draft["publication"]
+    required = {i["issue_id"] for i in draft["issues"] if i.get("requires_ack")}
+    if required != set(data.acknowledged_issue_ids) or draft["state"] != "ready_for_review" or evaluate(draft):
+        raise ToolError("CONFIRMATION_REQUIRED", "草稿尚有待解决的问题")
+    gate = await acquire(ctx, draft, "publish:" + data.review_id)
+    try:
+        current = await get_draft(ctx, data.draft_id)
+        if current["revision"] != draft["revision"] or current.get("review_id") != data.review_id:
+            raise ToolError("REVISION_CONFLICT", "草稿已被其他请求修改")
+        if current.get("publication"):
+            return current["publication"]
+        async with in_transaction() if isinstance(ctx.store, MySQLStore) else nullcontext():
+            result = await publish_native(current, ctx, services, scope)
+            records = publication_index(current, result)
+            current.update(state="published", publication=result)
+            if not await ctx.store.commit_publication(current, records):
+                raise ToolError("REVISION_CONFLICT", "发布回执与当前修订不符")
+        return result
+    finally:
+        await release(ctx, gate)

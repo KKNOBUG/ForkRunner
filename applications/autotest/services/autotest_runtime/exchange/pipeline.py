@@ -28,6 +28,7 @@ class ExtractAssertPipeline:
             assert_validators: Optional[Sequence[StepAssertValidatorItem]] = None,
             response_text: Optional[str] = None,
             response_json: Optional[Union[list, dict]] = None,
+            response_status: Optional[int] = None,
             response_headers: Optional[Dict[str, Any]] = None,
             response_cookies: Optional[Dict[str, Any]] = None,
             request_text: Optional[str] = None,
@@ -49,6 +50,7 @@ class ExtractAssertPipeline:
         :param assert_validators: 断言规则；None视为空列表
         :param response_text: 响应正文
         :param response_json: 响应JSON，或DB/Redis操作结果列表
+        :param response_status: HTTP响应状态码
         :param response_headers: 响应头
         :param response_cookies: 响应Cookie
         :param request_text: 请求正文
@@ -71,6 +73,7 @@ class ExtractAssertPipeline:
             extract_variables=extract_variables or [],
             response_text=response_text,
             response_json=response_json,
+            response_status=response_status,
             response_headers=response_headers,
             response_cookies=response_cookies,
             request_text=request_text,
@@ -103,10 +106,13 @@ class ExtractAssertPipeline:
                     scope="session_variables",
                 )
 
+        from applications.autotest.mcp.draft_expectations import resolve_matrix_expectations
+        assert_validators, step_struct = resolve_matrix_expectations(assert_validators, step_struct)
         validator_results = AssertPipeline.run_assert_validators(
             assert_validators=assert_validators or [],
             response_text=response_text,
             response_json=response_json,
+            response_status=response_status,
             response_headers=response_headers,
             response_cookies=response_cookies,
             request_text=request_text,

@@ -158,6 +158,14 @@ class ProjectConfig(BaseSettings):
     OUTPUT_UPLOAD_DIR: str = os.path.abspath(os.path.join(OUTPUT_DIR, "upload"))
     OUTPUT_MEDIA_DIR: str = os.path.abspath(os.path.join(OUTPUT_DIR, "media"))
     OUTPUT_XLSX_DIR: str = os.path.abspath(os.path.join(OUTPUT_DIR, "xlsx"))
+
+    # MCP门面与平台后端共享按账号隔离的草稿和操作回执。
+    MCP_STATE_PATH: str = os.path.join(OUTPUT_DIR, "mcp", "state.sqlite3")
+    MCP_STORE_BACKEND: Literal["sqlite", "mysql"] = "sqlite"
+    MCP_PLATFORM_URL: str = ""
+    MCP_PUBLIC_URL: str = ""
+    MCP_PLATFORM_TOKEN: SecretStr = SecretStr("")
+    MCP_OAUTH_REDIRECT_URIS: List[str] = []
     SERVICES_DIR: str = os.path.abspath(os.path.join(_PROJECT_ROOT, "services"))
     STATIC_DIR: str = os.path.abspath(os.path.join(_PROJECT_ROOT, "static"))
     STATIC_IMG_DIR: str = os.path.abspath(os.path.join(STATIC_DIR, "avatar"))

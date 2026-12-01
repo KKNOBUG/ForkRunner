@@ -13,6 +13,10 @@ from enums import AutoTestTaskStatus, AutoTestTaskType
 # Celery 注册名 → 任务类型 / 默认展示名
 # 新增任务必须在此登记，否则 worker 建执行记录时拿不到 task_type，执行记录不会被异步中心展示
 CELERY_TASK_META: Dict[str, Dict[str, Any]] = {
+    "celery_scheduler.tasks.task_mcp_script_import.run_script_import": {
+        "task_type": AutoTestTaskType.MCP_SCRIPT_IMPORT,
+        "task_name": "外部脚本导入",
+    },
     "celery_scheduler.tasks.task_autotest_case.run_autotest_task": {
         "task_type": AutoTestTaskType.MULTIPLE_CASE_EXECUTE,
         "task_name": "多个用例执行",
@@ -45,6 +49,7 @@ CELERY_TASK_META: Dict[str, Dict[str, Any]] = {
 
 # 异步中心任务类型集合：命中者创建执行记录时展示名按「{任务类型}-{时间戳}」规则生成；
 ASYNC_CENTER_TASK_TYPES: Tuple[AutoTestTaskType, ...] = (
+    AutoTestTaskType.MCP_SCRIPT_IMPORT,
     AutoTestTaskType.EXPORT_PUBLIC_API_SCRIPT,
     AutoTestTaskType.EXPORT_PUBLIC_API_DATAGRAM,
     AutoTestTaskType.IMPORT_PUBLIC_API_SCRIPT,

@@ -286,6 +286,15 @@ class PlaceholderResolver:
         # dict/list 递归异常或整体异常时记录日志并返回原值，不向上抛异常
         try:
             if isinstance(value, str):
+                if value.startswith("$" + "{mcp_generate_"):
+                    from applications.autotest.mcp.draft_rules import typed_generator
+                    from common.generate_utils import GenerateUtils
+
+                    generated = typed_generator(value)
+                    if generated:
+                        # 结构化数值初始变量直接保留原生结果，供保型JSON字段读取。
+                        function, kwargs = generated
+                        return getattr(GenerateUtils(), function)(**kwargs)
                 if "${" in value and value.startswith(("{", "[")):
                     try:
                         value_json = orjson.loads(value)

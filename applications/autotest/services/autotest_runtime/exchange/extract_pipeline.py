@@ -20,6 +20,7 @@ class ExtractPipeline:
             extract_variables: Sequence[StepExtractVariableItem],
             response_text: Optional[str] = None,
             response_json: Optional[Union[list, dict]] = None,
+            response_status: Optional[int] = None,
             response_headers: Optional[Dict[str, Any]] = None,
             response_cookies: Optional[Dict[str, Any]] = None,
             request_text: Optional[str] = None,
@@ -36,6 +37,7 @@ class ExtractPipeline:
         :param extract_variables: 提取规则列表
         :param response_text: 响应正文
         :param response_json: 响应JSON，或DB/Redis步骤的操作结果列表
+        :param response_status: HTTP响应状态码
         :param response_headers: 响应头
         :param response_cookies: 响应Cookie
         :param request_text: 请求正文
@@ -87,6 +89,7 @@ class ExtractPipeline:
                     index=index,
                     response_text=response_text,
                     response_json=response_json,
+                    response_status=response_status,
                     response_headers=response_headers,
                     response_cookies=response_cookies,
                     request_text=request_text,

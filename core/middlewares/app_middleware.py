@@ -256,6 +256,9 @@ async def logging_middleware(request: Request, call_next):
 
         # JSON请求保留结构并递归脱敏；无法可靠解析的非JSON原文不落审计，避免口令/XML秘密绕过字段级脱敏
         body_text: str = request_body.decode("utf-8", errors="ignore") if isinstance(request_body, bytes) else (request_body or "")
+        if request.url.path == "/yk/autotest/mcp/capture/create":
+            # 用户交接的响应报文只进入短期私有样例，审计记录动作与返回的引用。
+            body_text = ""
         try:
             masked_body: str = orjson.dumps(_mask_sensitive(orjson.loads(body_text))).decode()
         except orjson.JSONDecodeError:

@@ -96,6 +96,7 @@ class AutoTestTaskType(StringEnum):
     """
     任务业务类型：Task定义分类、Beat扫描过滤、执行记录分类均根据此区分。
     """
+    MCP_SCRIPT_IMPORT = "外部脚本导入"
     MULTIPLE_CASE_EXECUTE = "多个用例执行"  # 用例编排：任务列表定时/手动，多用例整树执行
     SINGLE_CASE_EXECUTE = "单个用例执行"  # 单用例步骤树异步执行
     SCHEDULE_SCANNER = "调度任务扫描"  # Beat 扫描派发（通常不写 Record）
