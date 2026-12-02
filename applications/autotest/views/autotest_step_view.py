@@ -773,7 +773,8 @@ async def debug_tcp_request(
     """
     try:
         data = await StepDebugService.debug_tcp(debug_in, services, scope)
-        return SuccessResponse(message=data.get("notice") or "TCP请求调试完成", data=data)
+        notice = data.pop("notice", None)
+        return SuccessResponse(message=notice or "TCP请求调试完成", data=data)
     except NotFoundException as e:
         return NotFoundResponse(message=str(e.message))
     except ParameterException as e:
