@@ -2767,7 +2767,7 @@ class BaseQuoteCaseStepExecutor(BaseStepExecutor):
         # 同名提取/断言则按执行先后自然覆盖；返回 model_copy 副本不修改被引用用例树上的原对象
         if not self.allowed_merge_and_override_fields:
             return quote_step
-        if quote_step.step_type not in (AutoTestStepType.HTTP, AutoTestStepType.TCP):
+        if quote_step.step_type not in (AutoTestStepType.HTTP, AutoTestStepType.TCP, AutoTestStepType.OPEN_API):
             return quote_step
         update: Dict[str, Any] = {}
         for field_name in self.allowed_append_fields_container:
