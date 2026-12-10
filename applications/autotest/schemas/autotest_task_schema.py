@@ -83,6 +83,7 @@ class AutoTestTaskCreate(BaseModel):
     task_notifier: Optional[List[str]] = Field(None, description="任务执行通知人员")
     task_enabled: Optional[bool] = Field(False, description="是否启动调度")
     dataset_enabled: bool = Field(False, description="是否启用数据源")
+    devops_publish_run: bool = Field(False, description="是否允许DevOps发布触发执行")
     created_user: Optional[UpperStr] = Field(None, max_length=16, description="创建人员")
 
 
@@ -109,6 +110,7 @@ class AutoTestTaskUpdate(BaseModel):
     task_notifier: Optional[List[str]] = Field(None, description="任务执行通知人员")
     task_enabled: Optional[bool] = Field(None, description="是否启动调度")
     dataset_enabled: Optional[bool] = Field(None, description="是否启用数据源")
+    devops_publish_run: Optional[bool] = Field(None, description="是否允许DevOps发布触发执行")
     updated_user: Optional[UpperStr] = Field(None, max_length=16, description="更新人员")
 
 

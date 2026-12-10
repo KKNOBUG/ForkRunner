@@ -686,7 +686,7 @@ async def devops_publish_start(
         services: AutoTestServices = DependAutoTestServices,
 ):
     """
-    DevOps发布系统触发：appPaso(应用标识)解析应用，匹配涉及环境包含deployEnv任意一项的任务并下发立即执行。
+    DevOps发布系统触发：appPaso(应用标识)解析应用，匹配涉及环境包含deployEnv任意一项且开启DevOps发布触发开关的任务并下发立即执行。
 
     :param publish_in: reforward包装的DevOps报文
     :param services: 自动化测试CRUD依赖聚合
@@ -713,7 +713,9 @@ async def devops_publish_start(
         env_q = Q()
         for env_name in deploy_envs:
             env_q |= Q(task_involve_envs__contains=[env_name])
-        tasks = await AutoTestTaskModel.filter(Q(task_project=project.id) & env_q & Q(state__not=1))
+        tasks = await AutoTestTaskModel.filter(
+            Q(task_project=project.id) & env_q & Q(devops_publish_run=True) & Q(state__not=1)
+        )
         if not tasks:
             return NotFoundResponse(message=f"未匹配到任务: 应用标识[{app_paso}], 应用[{project.project_name}], 环境{deploy_envs}")
 
