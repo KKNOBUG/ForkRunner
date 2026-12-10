@@ -10,8 +10,11 @@ from tortoise.expressions import Q
 from applications.autotest.dependencies import AutoTestServices, DependAutoTestServices
 from applications.autotest.models.autotest_env_config_model import AutoTestEnvBindModel
 from applications.autotest.models.autotest_env_model import AutoTestEnvModel
+from applications.autotest.models.autotest_project_model import AutoTestProjectModel
+from applications.autotest.models.autotest_task_model import AutoTestTaskModel
 from applications.autotest.schemas.autotest_record_schema import AutoTestRecordSelect, AutoTestRecordBatchDelete
 from applications.autotest.schemas.autotest_task_schema import (
+    AutoTestDevopsPublishStart,
     AutoTestTaskCreate,
     AutoTestTaskId,
     AutoTestTaskSchedulePreview,
@@ -47,6 +50,9 @@ from core.responses import (
 from services import DataScope, DependTagScope, get_current_username
 
 autotest_task = APIRouter()
+
+# DevOps免鉴权入口：经 autotest_public 挂载（配套 auth_middleware 白名单放行），不走RBAC
+autotest_task_public = APIRouter()
 
 
 @autotest_task.post("/create", summary="新增任务", description="新增任务信息")
@@ -672,3 +678,73 @@ async def delete_task_records(
     except Exception as e:
         LOGGER.error(f"批量删除执行记录失败，异常描述: {e}\n{traceback.format_exc()}")
         return FailureResponse(message=f"批量删除失败，异常描述: {str(e)}")
+
+
+@autotest_task_public.post("/devops/publish/start", summary="DevOps发布触发任务", description="按应用标识与执行环境匹配任务并立即执行(免鉴权)")
+async def devops_publish_start(
+        publish_in: AutoTestDevopsPublishStart = Body(..., description="DevOps发布报文"),
+        services: AutoTestServices = DependAutoTestServices,
+):
+    """
+    DevOps发布系统触发：appPaso(应用标识)解析应用，匹配涉及环境包含deployEnv任意一项的任务并下发立即执行。
+
+    :param publish_in: reforward包装的DevOps报文
+    :param services: 自动化测试CRUD依赖聚合
+    :return: 统一HTTP响应，data为逐任务下发结果明细
+    """
+    try:
+        payload = publish_in.reforward
+        app_paso = str(payload.get("appPaso") or "").strip()
+        raw_envs = payload.get("deployEnv")
+        if not app_paso:
+            return ParameterResponse(message="参数[appPaso]不允许为空")
+        if not isinstance(raw_envs, list) or not raw_envs:
+            return ParameterResponse(message="参数[deployEnv]不允许为空且必须为数组")
+        deploy_envs = [str(env).strip() for env in raw_envs if str(env).strip()]
+        if not deploy_envs:
+            return ParameterResponse(message="参数[deployEnv]不允许为空")
+        projects = await AutoTestProjectModel.filter(project_mark=app_paso, state__not=1)
+        if not projects:
+            return ParameterResponse(message=f"应用标识[{app_paso}]不存在")
+        if len(projects) > 1:
+            return ParameterResponse(message=f"应用标识[{app_paso}]不唯一")
+
+        project = projects[0]
+        env_q = Q()
+        for env_name in deploy_envs:
+            env_q |= Q(task_involve_envs__contains=[env_name])
+        tasks = await AutoTestTaskModel.filter(Q(task_project=project.id) & env_q & Q(state__not=1))
+        if not tasks:
+            return NotFoundResponse(message=f"未匹配到任务: 应用标识[{app_paso}], 应用[{project.project_name}], 环境{deploy_envs}")
+
+        from celery_scheduler.tasks.task_autotest_case import run_autotest_task
+        from enums import AutoTestReportType
+        results = []
+        for task in tasks:
+            if await services.task_curd.is_execution_running(task.id):
+                results.append({
+                    "task_id": task.id,
+                    "task_name": task.task_name,
+                    "dispatched": False,
+                    "message": "任务正在执行中, 本次触发已跳过",
+                })
+                continue
+            run_autotest_task.apply_async(
+                kwargs={"task_id": task.id, "report_type": AutoTestReportType.ASYNC_EXEC},
+                __task_id=task.id,
+            )
+            results.append({
+                "task_id": task.id,
+                "task_name": task.task_name,
+                "dispatched": True,
+                "message": "已下发执行, 请稍后在报告中查看结果",
+            })
+        dispatched = sum(1 for item in results if item["dispatched"])
+        LOGGER.info(
+            f"DevOps发布触发任务完成, "
+            f"关键字段: [app_paso={app_paso}, deployEnv={deploy_envs}, count={len(tasks)}, dispatched={dispatched}]"
+        )
+        return SuccessResponse(message=f"DevOps发布触发任务成功", data=results, total=len(results))
+    except Exception as e:
+        LOGGER.error(f"DevOps发布触发任务失败，异常描述: {e}\n{traceback.format_exc()}")
+        return FailureResponse(message=f"DevOps发布触发任务失败，异常描述: {e}")

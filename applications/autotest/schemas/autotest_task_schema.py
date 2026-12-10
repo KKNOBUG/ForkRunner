@@ -133,3 +133,9 @@ class AutoTestTaskId(BaseModel):
     """单任务主键入参：供执行/启动/停止/复制等单任务操作端点共用。"""
 
     task_id: int = Field(..., ge=1, description="任务ID")
+
+
+class AutoTestDevopsPublishStart(BaseModel):
+    """DevOps发布触发入参：reforward原样包装调用方完整报文。"""
+
+    reforward: Dict[str, Any] = Field(..., description="DevOps完整请求内容")

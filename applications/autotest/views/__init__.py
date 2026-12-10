@@ -15,13 +15,13 @@ from .autotest_project_view import autotest_project
 from .autotest_report_view import autotest_report
 from .autotest_step_view import autotest_step
 from .autotest_tag_view import autotest_tag
-from .autotest_task_view import autotest_task
+from .autotest_task_view import autotest_task, autotest_task_public
 from .autotest_tcp_test_view import autotest_tcp_test
 from .autotest_tool_view import autotest_tool
 
 autotest = APIRouter()
 
-# tags 取 ResourceTag.desc（唯一事实源），启动契约据此绑定资源族，禁止手写中文字面量
+# tags 取 ResourceTag.xx.desc 唯一事实源
 autotest.include_router(autotest_case, prefix="/case", tags=[ResourceTag.CASE.desc])
 autotest.include_router(autotest_case_transfer, prefix="/case/transfer", tags=[ResourceTag.CASE.desc])
 autotest.include_router(autotest_step, prefix="/step", tags=[ResourceTag.STEP.desc])
@@ -38,6 +38,7 @@ autotest.include_router(autotest_data_source, prefix="/data_source", tags=[Resou
 autotest.include_router(autotest_http_xml_test, prefix="/http_xml_test", tags=[ResourceTag.DEBUG.desc])
 autotest.include_router(datagram_diff_router, prefix="/datagram_diff", tags=[ResourceTag.HTTP_COMPARE.desc])
 
-# 公开路由蓝图：TCP 测试服务器管理无需用户认证（配套 auth_middleware 白名单放行），
+# 公开路由蓝图：无需用户认证的入口
 autotest_public = APIRouter()
 autotest_public.include_router(autotest_tcp_test, prefix="/tcp_test", tags=[ResourceTag.DEBUG.desc])
+autotest_public.include_router(autotest_task_public, prefix="/task", tags=[ResourceTag.TASK.desc])
