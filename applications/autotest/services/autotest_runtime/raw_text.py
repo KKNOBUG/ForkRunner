@@ -57,11 +57,11 @@ def render_raw_text(template: str, variables: Any, log: Callable[[str], None], *
             log("【RAW变量】变量名称为空，保留原文")
             return match.group()
         try:
-            value = PlaceholderResolver._resolve_placeholder_inner(name, engine, variables)
+            value = PlaceholderResolver.resolve_placeholder_inner(name, engine, variables)
         except (KeyError, AttributeError) as exc:
             log(f"【RAW变量】{exc}")
             return match.group()
-        return PlaceholderArithmetic._formatter_resolved_placeholders(value)
+        return PlaceholderArithmetic.formatter_resolved_placeholders(value)
 
     def substitute(match: Match[str]) -> str:
         """使用场景字段覆盖本次变量引用。
@@ -73,7 +73,7 @@ def render_raw_text(template: str, variables: Any, log: Callable[[str], None], *
         key = _scene_key(name)
         if scene and key in scene:
             value = expand_dataset_special_value(scene[key])
-            text = PlaceholderArithmetic._formatter_resolved_placeholders(value)
+            text = PlaceholderArithmetic.formatter_resolved_placeholders(value)
             return UserCodeSandbox.RE_PLACEHOLDER.sub(resolve, text)
         return resolve(match)
 
