@@ -1959,6 +1959,7 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
             task_code: Optional[str] = None,
             dataset_enabled: bool = False,
             execute_mode: Optional[AutoTestTaskExecuteMode] = None,
+            batch_code: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         批量执行多个用例并汇总成功失败与明细。
@@ -1971,6 +1972,7 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
         :param task_code: 任务标识代码，可选
         :param dataset_enabled: 任务级数据源全局开关；启用时各用例自动纳入其全部数据场景执行
         :param execute_mode: 任务执行模式(并行执行/串行执行)；为空或串行时用例间顺序执行，并行时用例间并发执行(用例内多轮仍串行)
+        :param batch_code: 批次标识代码，可选；外部预生成传入时沿用，缺省自动生成
         :return: 含 batch_code、total_cases、success_cases、failed_cases、success_rate、results 的批次汇总字典
         """
         # batch_code 每次调用重新生成（时间戳-uuid），贯穿本批次所有报告与明细；
@@ -1985,7 +1987,7 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
         results: List[Dict[str, Any]] = []
         LOGGER.info(f"{'= ' * 20}批量执行开始{'= ' * 20}")
         LOGGER.info(f"本次批量执行的用例ID列表: {case_ids}")
-        batch_code: str = f"{int(datetime.datetime.now().timestamp())}-{uuid.uuid4().hex.upper()}"
+        batch_code: str = batch_code or f"{int(datetime.datetime.now().timestamp())}-{uuid.uuid4().hex.upper()}"
         cases_cfg_map: Dict[str, Any] = cases_execute_config if isinstance(cases_execute_config, dict) else {}
 
         # 并行执行模式判定：StringEnum继承str，枚举与存量字符串值等价比较；为空时视为串行(历史调用兼容)

@@ -57,7 +57,8 @@ def _should_close_schedule(task: Any) -> bool:
 async def _run_autotest_task_impl(
         task_id: int,
         report_type: Optional[AutoTestReportType] = None,
-        execute_user: Optional[str] = None
+        execute_user: Optional[str] = None,
+        batch_code: Optional[str] = None
 ) -> Dict[str, Any]:
     """
     执行单个自动化任务的核心逻辑，区分手动与扫描触发并写回执行状态。
@@ -68,6 +69,7 @@ async def _run_autotest_task_impl(
     :param task_id: 自动化任务主键ID
     :param report_type: 报告类型；为ASYNC_EXEC或异步执行时根据手动执行处理
     :param execute_user: 手动触发人账号；定时触发时为空，回退取任务维护人(配置即触发)
+    :param batch_code: 批次标识代码，可选；外部预生成传入时透传沿用，缺省由批量执行自动生成
     :return: 含success、task_id及批次执行汇总的字典
     :raises Exception: 执行过程异常时重新抛出，供Celery on_failure更新记录
     """
@@ -143,6 +145,7 @@ async def _run_autotest_task_impl(
             dataset_enabled=bool(getattr(task, "dataset_enabled", False)),
             # 执行模式取自任务配置(并行执行/串行执行)：造数依赖类任务配置串行以保持用例先后顺序
             execute_mode=getattr(task, "task_execute_mode", None),
+            batch_code=batch_code,
         )
         elapsed = (datetime.now() - started).total_seconds()
         total_cases = int(result.get("total_cases") or 0)
@@ -266,6 +269,7 @@ def run_autotest_task(
         task_id: int,
         report_type: Optional[AutoTestReportType] = None,
         created_user: Optional[str] = None,
+        batch_code: Optional[str] = None,
 ):
     """
     执行单个自动化任务，由扫描或API触发。
@@ -273,6 +277,7 @@ def run_autotest_task(
     :param task_id: 自动化任务主键ID
     :param report_type: 报告类型(手动异步/调度)
     :param created_user: 触发用户账号(可选)
+    :param batch_code: 批次标识代码(可选)；外部预生成传入时沿用，缺省自动生成
     :return: 任务执行结果字典（success/task_id/批次汇总）；业务失败不抛异常
     """
     # created_user 随kwargs传到Worker：task_prerun写入执行记录，并回填任务表last_execute_user(定时触发为空时由impl回退维护人)
@@ -280,6 +285,7 @@ def run_autotest_task(
         _run_autotest_task_impl(
             task_id=task_id,
             report_type=report_type,
-            execute_user=created_user
+            execute_user=created_user,
+            batch_code=batch_code
         )
     )

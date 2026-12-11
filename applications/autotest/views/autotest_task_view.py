@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 import os
 import traceback
+import uuid
+from datetime import datetime
 from typing import Optional
 
 from fastapi import APIRouter, Body, Query, Path
@@ -727,17 +729,21 @@ async def devops_publish_start(
                 results.append({
                     "task_id": task.id,
                     "task_name": task.task_name,
+                    "batch_code": None,
                     "dispatched": False,
                     "message": "任务正在执行中, 本次触发已跳过",
                 })
                 continue
+            # 批次号下发前预生成并透传Worker沿用，第三方凭返回的batch_code直接定位本批次报告
+            batch_code = f"{int(datetime.now().timestamp())}-{uuid.uuid4().hex.upper()}"
             run_autotest_task.apply_async(
-                kwargs={"task_id": task.id, "report_type": AutoTestReportType.ASYNC_EXEC},
+                kwargs={"task_id": task.id, "report_type": AutoTestReportType.ASYNC_EXEC, "batch_code": batch_code},
                 __task_id=task.id,
             )
             results.append({
                 "task_id": task.id,
                 "task_name": task.task_name,
+                "batch_code": batch_code,
                 "dispatched": True,
                 "message": "已下发执行, 请稍后在报告中查看结果",
             })
