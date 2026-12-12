@@ -2790,7 +2790,7 @@ class BaseQuoteCaseStepExecutor(BaseStepExecutor):
         # 同名提取/断言则按执行先后自然覆盖；返回 model_copy 副本不修改被引用用例树上的原对象
         if not self.allowed_merge_and_override_fields:
             return quote_step
-        if quote_step.step_type not in (AutoTestStepType.HTTP, AutoTestStepType.TCP):
+        if quote_step.step_type not in (AutoTestStepType.HTTP, AutoTestStepType.TCP, AutoTestStepType.OPEN_API):
             return quote_step
         update: Dict[str, Any] = {}
         for field_name in self.allowed_append_fields_container:
@@ -3118,7 +3118,7 @@ class TcpStepExecutor(BaseStepExecutor):
             request_port: Optional[str] = (current_step_config.config_port or "").strip() or None
             if not request_url or not request_port:
                 raise StepExecutionError(f"【TCP请求】请求主机[{request_url!r}]或请求端口[{request_port!r}]不是有效的配置")
-            if not request_port.isdigit():
+            if not request_port.isdecimal():
                 raise StepExecutionError(f"【TCP请求】请求端口[{request_port!r}]不是有效的数字")
 
             # 参数化驱动：与HTTP步骤同一加载口径（引用链内层直接消费引用壳预载的快照）

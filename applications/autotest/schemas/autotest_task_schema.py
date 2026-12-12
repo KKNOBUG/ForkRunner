@@ -83,6 +83,7 @@ class AutoTestTaskCreate(BaseModel):
     task_notifier: Optional[List[str]] = Field(None, description="任务执行通知人员")
     task_enabled: Optional[bool] = Field(False, description="是否启动调度")
     dataset_enabled: bool = Field(False, description="是否启用数据源")
+    devops_publish_run: bool = Field(False, description="是否允许DevOps发布触发执行")
     created_user: Optional[UpperStr] = Field(None, max_length=16, description="创建人员")
 
 
@@ -109,6 +110,7 @@ class AutoTestTaskUpdate(BaseModel):
     task_notifier: Optional[List[str]] = Field(None, description="任务执行通知人员")
     task_enabled: Optional[bool] = Field(None, description="是否启动调度")
     dataset_enabled: Optional[bool] = Field(None, description="是否启用数据源")
+    devops_publish_run: Optional[bool] = Field(None, description="是否允许DevOps发布触发执行")
     updated_user: Optional[UpperStr] = Field(None, max_length=16, description="更新人员")
 
 
@@ -133,3 +135,9 @@ class AutoTestTaskId(BaseModel):
     """单任务主键入参：供执行/启动/停止/复制等单任务操作端点共用。"""
 
     task_id: int = Field(..., ge=1, description="任务ID")
+
+
+class AutoTestDevopsPublishStart(BaseModel):
+    """DevOps发布触发入参：reforward原样包装调用方完整报文。"""
+
+    reforward: Dict[str, Any] = Field(..., description="DevOps完整请求内容")

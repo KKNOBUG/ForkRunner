@@ -798,7 +798,7 @@ class StepDebugService:
                     f"TCP请求调试失败, 执行配置[{endpoint.config_name}]的服务器地址或端口未配置"
                 )
             )
-        if not port.isdigit():
+        if not port.isdecimal():
             raise StepDebugException(
                 message=f"TCP请求调试失败, 执行配置[{endpoint.config_name}]的端口[{port}]不是有效数字"
             )
@@ -834,7 +834,9 @@ class StepDebugService:
         log("【参数替换】结束")
 
         payload = select_tcp_payload(
-            request_args_type, request_text=request_text, request_body=request_body, serialize_json=True
+            request_args_type=request_args_type,
+            request_text=request_text,
+            request_body=request_body
         )
         frame_config = resolve_tcp_frame_config(debug_in)
         # 连接超时固定15秒；响应超时取 tcp_response_timeout，read_td为空时回落30秒
@@ -877,10 +879,7 @@ class StepDebugService:
                 notice = None
                 # 仅对端未响应任何字节时提示；合法空帧（0长度正文/仅结束符）response_received为True不提示
                 if not frame_config.send_only and not utils.response_received:
-                    notice = (
-                        "请求报文发送成功, 但未收到响应报文: 请检查环境配置是否正确(帧口径/响应超时); "
-                        "若对端为通讯级(只发不答)协议则属正常"
-                    )
+                    notice = "请求报文发送成功, 但未收到响应报文: 请检查环境配置是否正确(帧口径/响应超时)"
                     log(f"TCP调试: {notice}")
             except (ReqInvalidException, ResInvalidException) as e:
                 LOGGER.error(f"{e.message}\n{traceback.format_exc()}")
@@ -903,7 +902,9 @@ class StepDebugService:
             request_text_for_extract = request_text
         else:
             request_json_for_extract, request_text_for_extract = resolve_tcp_request_extract_sources(
-                request_body=request_body, request_text=request_text
+                request_body=request_body,
+                request_text=request_text,
+                payload=payload
             )
 
         extract_results, validator_results = cls.run_extract_and_assert_for_debug(

@@ -115,7 +115,7 @@ class ProjectConfig(BaseSettings):
     # 调试配置
     SERVER_APP: str = "backend_main:app"
     # SERVER_HOST: str = ShellUtils.acquire_localhost()
-    SERVER_HOST: str = "192.168.113.77"
+    SERVER_HOST: str = "192.168.130.76"
     SERVER_SYSTEM: str = platform.system()
     # 服务启动端口：开发8520 / 测试8522 / 生产8521，由各环境文件提供
     SERVER_PORT: int = Field(..., ge=1, le=65535, description="服务启动端口")

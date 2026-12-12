@@ -451,6 +451,7 @@ class AutoTestTaskCrud(ScaffoldCrud[AutoTestTaskModel, AutoTestTaskCreate, AutoT
             task_case_ids=source.task_case_ids,
             task_kwargs=source.task_kwargs,
             dataset_enabled=source.dataset_enabled,
+            devops_publish_run=source.devops_publish_run,
             cases_execute_config=source.cases_execute_config,
             task_schedule_expr=source.task_schedule_expr,
             task_periodic_expr=source.task_periodic_expr,

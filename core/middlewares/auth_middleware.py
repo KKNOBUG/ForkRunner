@@ -28,6 +28,9 @@ PUBLIC_WHITELIST: tuple[str, ...] = (
 
     # TCP 测试服务
     "* /yk/autotest/tcp_test/*",
+
+    # DevOps发布触发任务
+    "POST /yk/autotest/task/devops/publish/start",
 )
 
 # 幂等登出允许失效凭证完成本地退出；

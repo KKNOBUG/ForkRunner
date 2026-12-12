@@ -602,6 +602,89 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
 
         return {"case": case_info or {}, "steps": steps}
 
+    async def get_cases_copy_tree(
+            self,
+            case_ids: Optional[List[int]] = None,
+            case_codes: Optional[List[str]] = None,
+            scope: Optional[DataScope] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        批量读取多个用例的步骤树副本并按入参顺序返回。
+
+        :param case_ids: 用例主键ID列表，与case_codes二选一（同时传递时以case_ids为准，重复ID去重保序）
+        :param case_codes: 用例标识代码列表，与case_ids二选一（重复编码去重保序）
+        :param scope: 数据权限上下文，传入时逐个校验用例所属人的读范围
+        :return: [{"case": {...}, "steps": [...]}] 列表，顺序与入参一致，每组结构与单用例复制副本相同
+        :raises ParameterException: case_ids 与 case_codes 同时为空
+        :raises NotFoundException: 任一所选用例不存在（首个异常立即上抛，不返回部分结果）
+        """
+        if not case_ids and not case_codes:
+            error_message: str = "参数[case_ids, case_codes]不允许同时为空"
+            LOGGER.error(error_message)
+            raise ParameterException(message=error_message)
+
+        if case_ids:
+            targets: List[Tuple[Optional[int], Optional[str]]] = [(tid, None) for tid in dict.fromkeys(case_ids)]
+        else:
+            targets: List[Tuple[Optional[int], Optional[str]]] = [(None, tcd) for tcd in dict.fromkeys(case_codes)]
+
+        # 各用例副本相互独立，并发加载摊薄往返开销；gather 结果与 targets 顺序严格一致；
+        # 任一用例异常立即上抛，不返回部分结果，与批量操作全有或全无口径一致
+        copies = await asyncio.gather(*[
+            self.get_copy_tree(case_id=target_id, case_code=target_code, scope=scope)
+            for target_id, target_code in targets
+        ])
+        LOGGER.info(f"多用例步骤树副本批量读取完成: 用例数={len(targets)}")
+        return list(copies)
+
+    async def get_cases_tree(
+            self,
+            case_ids: Optional[List[int]] = None,
+            case_codes: Optional[List[str]] = None,
+            scope: Optional[DataScope] = None,
+    ) -> Tuple[List[List[Dict[str, Any]]], int]:
+        """
+        批量读取多个用例的步骤树，按入参顺序返回每个用例独立的步骤树列表。
+
+        :param case_ids: 用例主键ID列表，与case_codes二选一（同时传递时以case_ids为准，重复ID去重保序）
+        :param case_codes: 用例标识代码列表，与case_ids二选一（重复编码去重保序）
+        :param scope: 数据权限上下文，传入时逐个校验用例所属人的读范围
+        :return: ([[...], [...]], 步骤总数)；每个内层列表结构与单用例/tree接口data一致，外层顺序与入参一致
+        :raises ParameterException: case_ids 与 case_codes 同时为空
+        :raises NotFoundException: 任一所选用例不存在（首个异常立即上抛，不返回部分结果）
+        """
+        if not case_ids and not case_codes:
+            error_message: str = "参数[case_ids, case_codes]不允许同时为空"
+            LOGGER.error(error_message)
+            raise ParameterException(message=error_message)
+
+        if case_ids:
+            targets: List[Tuple[Optional[int], Optional[str]]] = [(tid, None) for tid in dict.fromkeys(case_ids)]
+        else:
+            targets: List[Tuple[Optional[int], Optional[str]]] = [(None, tcd) for tcd in dict.fromkeys(case_codes)]
+
+        # 各用例步骤树相互独立，并发加载摊薄往返开销；gather 结果与 targets 顺序严格一致，
+        # 每个用例独立成组（不拍平、不建下标映射），内层结构与/tree接口data完全一致；
+        # 任一用例异常立即上抛，不返回部分结果，与批量操作全有或全无口径一致
+        loads = await asyncio.gather(*[
+            self.get_case_tree(case_id=target_id, case_code=target_code, scope=scope)
+            for target_id, target_code in targets
+        ])
+
+        groups: List[List[Dict[str, Any]]] = []
+        total_steps: int = 0
+        for load in loads:
+            if load.root_steps:
+                groups.append([s.model_dump(mode="json") for s in load.root_steps])
+            elif load.case_only_when_no_steps is not None:
+                groups.append([{"case": load.case_only_when_no_steps.model_dump(mode="json")}])
+            else:
+                groups.append([])
+            total_steps += load.step_counter.total_steps
+
+        LOGGER.info(f"多用例步骤树批量读取完成: 用例数={len(targets)}, 步骤总数={total_steps}")
+        return groups, total_steps
+
     async def get_cases_splice_tree(
             self,
             case_ids: Optional[List[int]] = None,
@@ -1876,6 +1959,7 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
             task_code: Optional[str] = None,
             dataset_enabled: bool = False,
             execute_mode: Optional[AutoTestTaskExecuteMode] = None,
+            batch_code: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         批量执行多个用例并汇总成功失败与明细。
@@ -1888,6 +1972,7 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
         :param task_code: 任务标识代码，可选
         :param dataset_enabled: 任务级数据源全局开关；启用时各用例自动纳入其全部数据场景执行
         :param execute_mode: 任务执行模式(并行执行/串行执行)；为空或串行时用例间顺序执行，并行时用例间并发执行(用例内多轮仍串行)
+        :param batch_code: 批次标识代码，可选；外部预生成传入时沿用，缺省自动生成
         :return: 含 batch_code、total_cases、success_cases、failed_cases、success_rate、results 的批次汇总字典
         """
         # batch_code 每次调用重新生成（时间戳-uuid），贯穿本批次所有报告与明细；
@@ -1902,7 +1987,7 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
         results: List[Dict[str, Any]] = []
         LOGGER.info(f"{'= ' * 20}批量执行开始{'= ' * 20}")
         LOGGER.info(f"本次批量执行的用例ID列表: {case_ids}")
-        batch_code: str = f"{int(datetime.datetime.now().timestamp())}-{uuid.uuid4().hex.upper()}"
+        batch_code: str = batch_code or f"{int(datetime.datetime.now().timestamp())}-{uuid.uuid4().hex.upper()}"
         cases_cfg_map: Dict[str, Any] = cases_execute_config if isinstance(cases_execute_config, dict) else {}
 
         # 并行执行模式判定：StringEnum继承str，枚举与存量字符串值等价比较；为空时视为串行(历史调用兼容)

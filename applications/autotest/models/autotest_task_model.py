@@ -69,6 +69,7 @@ class AutoTestTaskModel(ScaffoldModel, MaintainMixin, TimestampMixin, StateModel
     task_notifier = fields.JSONField(default=None, null=True, description="任务执行通知人员")
     # dataset_enabled: 启用后，绑定的各个用例在执行环节时自动收集其全部数据场景(总执行轮次=执行次数×场景数)
     dataset_enabled = fields.BooleanField(default=False, description="是否启用数据源")
+    devops_publish_run = fields.BooleanField(default=False, description="是否允许DevOps发布触发执行")
     task_enabled = fields.BooleanField(default=False, index=True, description="是否启动调度")
 
     class Meta:
