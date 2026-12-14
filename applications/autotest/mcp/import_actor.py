@@ -1,6 +1,6 @@
 """为后台静态导入重新建立限于原用户权限的只读平台上下文。"""
 
-import json
+from json import loads
 from typing import Any
 
 from fastapi import HTTPException
@@ -26,6 +26,7 @@ class ImportContext:
         """
         self.user = user
         self.user_id = user.id
+        self.username = user.username
         self.store = store
 
     async def require_route(self, method: str, path: str) -> None:
@@ -55,19 +56,32 @@ class ImportContext:
         except (NoPermissionException, NotFoundException) as exc:
             raise ToolError("FORBIDDEN", "导入失败, 原用户已无法访问目标应用") from exc
 
-    async def api(self, method: str, path: str, *, params: dict) -> dict:
-        """对目标旧草稿中引用的报告、明细或公共接口重复执行原生读取校验。
+    async def api(
+        self, method: str, path: str, *, params: dict | None = None, json: dict | None = None
+    ) -> dict | list:
+        """按原用户权限读取环境配置和草稿引用的资源。
 
         :param method: 读取方法
         :param path: 可读取的原生入口
         :param params: 内部定位字段
+        :param json: 环境查询条件
         :return: 已校验的资源
         """
         from applications.autotest.dependencies import get_autotest_api_services
         from applications.autotest.views.autotest_case_view import get_case
         from applications.autotest.views.autotest_detail_view import get_step_detail
         from applications.autotest.views.autotest_report_view import get_report
+        from applications.autotest.schemas.autotest_env_schema import AutoTestEnvListQuery
+        from applications.autotest.schemas.autotest_env_config_schema import AutoTestEnvConfigSelect
+        from applications.autotest.views.autotest_env_view import list_environments
+        from applications.autotest.views.autotest_env_config_view import search_env_configs
 
+        queries = {
+            "/yk/autotest/env/list": (list_environments, ResourceTag.ENV, "env_in", AutoTestEnvListQuery),
+            "/yk/autotest/config/search": (
+                search_env_configs, ResourceTag.ENV_CONFIG, "config_in", AutoTestEnvConfigSelect
+            ),
+        }
         backends = {
             "/yk/autotest/case/get": (get_case, ResourceTag.CASE, {"case_code": None}),
             "/yk/autotest/detail/get": (
@@ -77,18 +91,23 @@ class ImportContext:
             ),
             "/yk/autotest/report/get": (get_report, ResourceTag.REPORT, {"report_id": None}),
         }
-        if method != "GET" or path not in backends:
+        if method == "POST" and path in queries:
+            read, tag, field, schema = queries[path]
+            arguments = {field: schema.model_validate(json)}
+        elif method == "GET" and path in backends and params is not None:
+            read, tag, defaults = backends[path]
+            arguments = defaults | params
+        else:
             raise ToolError("FORBIDDEN", "导入失败, 目标草稿引用无法核验")
         await self.require_route(method, path)
-        read, tag, defaults = backends[path]
         scope = await DataScope.from_user(self.user, tag.value)
         try:
             response = await read(
-                **(defaults | params), services=await get_autotest_api_services(), scope=scope
+                **arguments, services=await get_autotest_api_services(), scope=scope
             )
         except (NoPermissionException, NotFoundException) as exc:
             raise ToolError("FORBIDDEN", "导入失败, 目标草稿引用已不可见") from exc
-        envelope = json.loads(response.body)
+        envelope = loads(response.body)
         if envelope.get("status") != "success":
             raise ToolError("NOT_FOUND", "导入失败, 目标草稿引用已不可见")
         return envelope["data"]

@@ -22,6 +22,7 @@ from .dispatch import dispatch
 from .draft_rules import redact
 from .errors import ToolError
 from .oauth import SCOPES
+from .operator_identity import check_operator
 
 
 @dataclass(frozen=True)
@@ -36,20 +37,30 @@ grant: ContextVar[Grant] = ContextVar("scriptrunner_mcp_grant")
 ContextFactory = Callable[[str], AbstractAsyncContextManager[PlatformContext]]
 
 
-def make_server(family: str, context_factory: ContextFactory = platform_context) -> Server:
+def make_server(
+    family: str, context_factory: ContextFactory = platform_context, *, shared_account: bool | None = None,
+) -> Server:
     """为指定工具组注册MCP标准处理器。
 
     :param family: 工具组
     :param context_factory: 平台上下文工厂
+    :param shared_account: 是否共用账号，未指定时按请求是否绑定授权用户判断
     :return: SDK服务端
     """
     groups = {"all": frozenset(TOOLS), "imports": IMPORT_NAMES, "scripts": frozenset(TOOLS) - IMPORT_NAMES}
     names = groups[family]
     server = Server(
-        "ScriptRunner-" + family,
+        "ScriptRunner" if family == "all" else "ScriptRunner-" + family,
         version="1.0.0",
         instructions=(
             "先查上下文再编排，使用中文解释预览。用户要求执行时先取得plan_id再提交。"
+            "遇到EMPLOYEE_NO_REQUIRED先向用户询问本次工号，等待本人回答后用原request_id补传employee_no。"
+            "不得推测工号或沿用其他会话的回答。工号由用户自报，不能用于登录或授权。"
+            "所属应用和PASO（paso、appPaso）均指project，名称或标识可传paso，禁止把数字标识当成ID。应用和执行环境只能从当前账号可见的已有记录选择，禁止新建、恢复或猜测标识。"
+            "未指定应用时列出已有应用并反问用户，遇到PROJECT_REQUIRED展示候选，收到回答后沿用原请求键。"
+            "未指定环境时即使只有一个候选也要反问。遇到ENV_问题用prepare_script的revise提交"
+            "environment_answer，包含question_id、env_id和config_mode。无可用配置时保留草稿，不得代选。"
+            "发布前展示将补齐的公共接口和脚本标签。"
             "导入与样例验证不发送业务请求。用原request_id重试相同写操作。"
         ),
     )
@@ -76,9 +87,13 @@ def make_server(family: str, context_factory: ContextFactory = platform_context)
             auth = grant.get()
             if tool_scope(name, arguments) not in auth.scopes:
                 raise ToolError("FORBIDDEN", "调用失败, 客户端未获此操作的授权")
+            if not auth.token:
+                check_operator(name, arguments, required=True)
             async with context_factory(auth.token) as ctx:
                 if auth.owner is not None and ctx.user_id != auth.owner:
                     raise ToolError("UNAUTHENTICATED", "鉴权失败, 平台账号与授权不符")
+                shared = auth.owner is None if shared_account is None else shared_account
+                check_operator(name, arguments, required=shared or not ctx.username)
                 ctx.delegated = (
                     {"kind": "oauth", "key": auth.grant_key} if auth.grant_key else {"kind": "platform"}
                 )
@@ -116,16 +131,17 @@ def make_server(family: str, context_factory: ContextFactory = platform_context)
     return server
 
 
-async def run_stdio(family: str) -> None:
+async def run_stdio(family: str, *, personal_account: bool = False) -> None:
     """以当前操作系统用户配置的委托凭证运行本地MCP服务。
 
     :param family: 工具组
+    :param personal_account: 是否由单个用户独享平台凭证
     :return: 无
     """
     from configure import PROJECT_CONFIG
     from .mysql_store import gateway_database
 
-    server = make_server(family)
+    server = make_server(family, shared_account=not personal_account)
     bound = grant.set(Grant(PROJECT_CONFIG.MCP_PLATFORM_TOKEN.get_secret_value(), None, frozenset(SCOPES)))
     try:
         async with gateway_database(), stdio_server() as (reader, writer):

@@ -6,7 +6,6 @@ from typing import Any
 from tortoise.exceptions import IntegrityError
 from tortoise.transactions import in_transaction
 
-from applications.autotest.models.autotest_env_config_model import AutoTestEnvConfigModel
 from applications.autotest.services.autotest_scope_guard import assert_cases_readable
 from applications.autotest.schemas.autotest_step_schema import AutoTestStepTreeUpdateItem
 from applications.autotest.services.autotest_tool_service import AutoTestToolService
@@ -14,12 +13,13 @@ from enums import ResourceTag
 from services import get_current_username
 
 from .draft_compile import binding_name, compile_draft, evaluate
+from .draft_defaults import apply_defaults
 from .draft_copy import definition_digest
 from .draft_rules import digest, step_entries
 from .draft_schema import Save
 from .draft_matrix import compile_matrices, save_matrices
 from .mysql_store import MySQLStore
-from .drafts import acquire, get_draft, release
+from .drafts import acquire, get_draft, release, upload_history
 from .errors import ToolError
 
 
@@ -68,13 +68,18 @@ async def asset_map(services: Any, draft: dict, scope: Any) -> dict[int, dict]:
     return result
 
 
-async def check_environment(scope: Any, draft: dict, assets: dict[int, dict]) -> None:
-    """批量核验实际运行配置与公共接口所属项目。
+async def check_environment(
+    scope: Any, draft: dict, assets: dict[int, dict], services: Any, tcp_bindings: set[tuple[int, int, str]]
+) -> None:
+    """批量核验HTTP和TCP请求的应用与环境绑定。
 
     :param scope: 平台资源范围
     :param draft: 当前草稿
     :param assets: 公共接口
+    :param services: 平台资源服务
+    :param tcp_bindings: TCP请求使用的应用、环境绑定和配置标识
     :return: 无
+    :raises ToolError: 环境不可读或缺少有效的TCP目标
     """
     required = {
         (
@@ -85,22 +90,37 @@ async def check_environment(scope: Any, draft: dict, assets: dict[int, dict]) ->
         for _, s, _ in step_entries(draft["scripts"])
         if s.get("env_ref") and s.get("asset_case_id")
     }
-    if not required:
+    bindings = required | tcp_bindings
+    if not bindings:
         return
-    rows = await AutoTestEnvConfigModel.filter(
-        env_bind_id__in={e[1] for e in required}, env_type="APP", env_bind__state__not=1, state__not=1
-    ).values("project_id", "env_bind_id", "config_mode", "created_user", "env_bind__created_user")
+    rows = await services.env_config_curd.model.filter(
+        env_bind_id__in={e[1] for e in bindings}, env_type="APP", env_bind__state__not=1, state__not=1
+    ).values(
+        "project_id", "env_bind_id", "config_mode", "created_user", "env_bind__created_user",
+        "env_bind__project_id", "env_bind__env_type", "config_host", "config_port",
+    )
     env_scope = await scope.for_tag(ResourceTag.ENV_CONFIG.value)
     await env_scope.load_owners([r["created_user"] for r in rows])
     parent_scope = await scope.for_tag(ResourceTag.ENV.value)
     await parent_scope.load_owners([r["env_bind__created_user"] for r in rows])
     readable = {
-        (r["project_id"], r["env_bind_id"], r["config_mode"])
+        (r["project_id"], r["env_bind_id"], r["config_mode"]): r
         for r in rows
         if env_scope.can_read(r["created_user"]) and parent_scope.can_read(r["env_bind__created_user"])
     }
-    if not required <= readable:
+    if not required <= readable.keys():
         raise ToolError("NOT_FOUND", "未找到可用的公共接口环境绑定")
+    if tcp_bindings:
+        from applications.autotest.services.autotest_jmeter_tcp import tcp_target
+
+        # TCP没有公共接口快照，须同时核对环境绑定对应的应用、节点类型和实际端口。
+        available = {
+            key for key, row in readable.items()
+            if key in tcp_bindings and row["env_bind__project_id"] == key[0]
+            and row["env_bind__env_type"] == "APP" and tcp_target(row["config_host"], row["config_port"])
+        }
+        if tcp_bindings != available:
+            raise ToolError("NOT_FOUND", "未找到可用的TCP请求环境绑定")
 
 
 async def publish_native(draft: dict, ctx: Any, services: Any, scope: Any) -> dict:
@@ -116,35 +136,8 @@ async def publish_native(draft: dict, ctx: Any, services: Any, scope: Any) -> di
     if not owner or not scope.can_write(owner):
         raise ToolError("FORBIDDEN", "当前用户没有新增脚本权限")
     token = digest([ctx.user_id, draft["draft_id"], draft["revision"]])
-    tags = {t for s in draft["scripts"] for t in s.get("tag_ids", [])}
     cases, models_by_id = [], {}
     async with in_transaction():
-        assets = await asset_map(services, draft, scope)
-        asset_projects = {
-            p for a in assets.values() for p in (a["request_project_id"], a["case"]["case_project"])
-        }
-        if asset_projects:
-            projects = await services.project_curd.model.filter(id__in=asset_projects, state__not=1).values(
-                "id", "created_user"
-            )
-            project_scope = await scope.for_tag(ResourceTag.PROJECT.value)
-            await project_scope.load_owners([p["created_user"] for p in projects])
-            if {p["id"] for p in projects if project_scope.can_read(p["created_user"])} != asset_projects:
-                raise ToolError("NOT_FOUND", "未找到可读取的公共接口所属应用")
-        await check_environment(scope, draft, assets)
-        if tags:
-            records = await services.tag_curd.get_by_ids(sorted(tags), on_error=True, state__not=1)
-            tag_scope = await scope.for_tag(ResourceTag.TAG.value)
-            await tag_scope.load_owners([t.created_user for t in records])
-            if any(not tag_scope.can_read(t.created_user) for t in records):
-                raise ToolError("NOT_FOUND", "未找到可用的脚本标签")
-            owners = {t.id: t.tag_project for t in records}
-            if any(
-                owners.get(t) != (s.get("project_id") or draft["project_id"])
-                for s in draft["scripts"]
-                for t in s["tag_ids"]
-            ):
-                raise ToolError("VALIDATION_FAILED", "脚本与所选标签所属应用不一致")
         anchor_code = "MCP" + digest([token, draft["scripts"][0]["script_key"]])[:40].upper()
         anchor = (
             await services.case_curd.model.filter(case_code=anchor_code, owner_user=owner)
@@ -160,6 +153,44 @@ async def publish_native(draft: dict, ctx: Any, services: Any, scope: Any) -> di
             if set(present) != expected:
                 raise ToolError("REVIEW_STALE", "此前提交的正式脚本已变化")
             return committed
+        # 同一配置标识可存在于多个环境，使用三项共同确定执行目标。
+        tcp_bindings = {
+            (step["project_id"], step["env_ref"]["env_id"], step["env_ref"]["config_mode"])
+            for _, step, _ in step_entries(draft["scripts"]) if step["kind"] == "tcp"
+        }
+        if tcp_bindings:
+            await ctx.require_route("POST", "/yk/autotest/env/list")
+            await ctx.require_route("POST", "/yk/autotest/config/search")
+        await apply_defaults(ctx, services, scope, draft)
+        tags = {t for s in draft["scripts"] for t in s.get("tag_ids", [])}
+        assets = await asset_map(services, draft, scope)
+        asset_projects = {
+            p for a in assets.values() for p in (a["request_project_id"], a["case"]["case_project"])
+        }
+        asset_projects.update(key[0] for key in tcp_bindings)
+        if asset_projects:
+            projects = await services.project_curd.model.filter(id__in=asset_projects, state__not=1).values(
+                "id", "created_user"
+            )
+            project_scope = await scope.for_tag(ResourceTag.PROJECT.value)
+            await project_scope.load_owners([p["created_user"] for p in projects])
+            if {p["id"] for p in projects if project_scope.can_read(p["created_user"])} != asset_projects:
+                label = "请求所属应用" if tcp_bindings else "公共接口所属应用"
+                raise ToolError("NOT_FOUND", f"未找到可读取的{label}")
+        await check_environment(scope, draft, assets, services, tcp_bindings)
+        if tags:
+            records = await services.tag_curd.get_by_ids(sorted(tags), on_error=True, state__not=1)
+            tag_scope = await scope.for_tag(ResourceTag.TAG.value)
+            await tag_scope.load_owners([t.created_user for t in records])
+            if any(not tag_scope.can_read(t.created_user) for t in records):
+                raise ToolError("NOT_FOUND", "未找到可用的脚本标签")
+            owners = {t.id: t.tag_project for t in records}
+            if any(
+                owners.get(t) != (s.get("project_id") or draft["project_id"])
+                for s in draft["scripts"]
+                for t in s["tag_ids"]
+            ):
+                raise ToolError("VALIDATION_FAILED", "脚本与所选标签所属应用不一致")
         matrices, matrix_issues = compile_matrices(draft)
         if matrix_issues:
             raise ToolError("VALIDATION_FAILED", "场景矩阵无法表达", matrix_issues)
@@ -250,6 +281,8 @@ async def publish_native(draft: dict, ctx: Any, services: Any, scope: Any) -> di
             "draft_id": draft["draft_id"],
             "revision": draft["revision"],
             "publication_id": "pub_" + token[:32],
+            "uploads": upload_history(draft),
+            **({"operator": draft["operator"]} if "operator" in draft else {}),
             "status": "ready",
             "cases": cases,
             "issues": [],

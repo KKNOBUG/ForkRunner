@@ -145,7 +145,9 @@ async def _run_autotest_task_impl(
         initial_variables = (task_kwargs.get("initial_variables") or []) if isinstance(task_kwargs, dict) else []
         started = datetime.now()
         if delegation or mcp_request or (isinstance(task.reserve_2, dict) and MANAGED in task.reserve_2):
-            result = await delegated_batch(task, exec_report_type, execute_user, scheduled_for, mcp_request)
+            result = await delegated_batch(
+                task, exec_report_type, execute_user, scheduled_for, mcp_request, batch_code=batch_code
+            )
         else:
             result = await AutoTestStepCrud().batch_execute_cases(
                 case_ids=case_ids,

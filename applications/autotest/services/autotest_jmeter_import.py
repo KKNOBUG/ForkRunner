@@ -15,6 +15,8 @@ from applications.autotest.schemas.autotest_step_schema import AutoTestStepTreeU
 from applications.autotest.services.autotest_jmeter_controls import convert_controller
 from applications.autotest.services.autotest_jmeter_functions import parse_jmeter_template
 from applications.autotest.services.autotest_jmeter_http import convert_http
+from applications.autotest.services.autotest_jmeter_tag import JMETER_TAG_NAME
+from applications.autotest.services.autotest_jmeter_tcp import TCP_SAMPLER, convert_tcp
 from applications.autotest.services.autotest_scope_guard import load_readable_project
 from core.exceptions import ParameterException
 from enums import AutoTestCaseType, AutoTestConfigNodeType, AutoTestStepType
@@ -48,6 +50,23 @@ def _kind(node: etree._Element) -> str:
     :return: 组件类型
     """
     return node.get("testclass") or node.tag
+
+
+def include_jmeter_node(node: etree._Element, depth: int) -> bool:
+    """确定当前组件是否参与预览和来源编号。
+
+    :param node: 原始组件
+    :param depth: 从测试计划开始的层级
+    :return: 保留可生成步骤的停用节点，排除停用的配置与处理器
+    """
+    if node.get("enabled", "true").lower() != "false":
+        return True
+    kind = _kind(node)
+    if depth == 0:
+        return kind == "TestPlan"
+    if depth == 1:
+        return kind.endswith("ThreadGroup")
+    return kind in {"HTTPSamplerProxy", TCP_SAMPLER} or (kind.endswith("Controller") and kind not in _REFERENCES)
 
 
 def _property(node: etree._Element, name: str, default: str = "") -> str:
@@ -119,8 +138,17 @@ class _Component:
     ref: str
     path: str
     size: int
+    inactive: bool = False
     children: list[_Component] = field(default_factory=list)
     writes: set[str] | None = field(default_factory=set)
+
+    @property
+    def disabled(self) -> bool:
+        """判断来源节点是否显式停用。
+
+        :return: 是否停用
+        """
+        return self.node.get("enabled", "true").lower() == "false"
 
     @property
     def kind(self) -> str:
@@ -132,24 +160,27 @@ class _Component:
 
 
 class _Preview:
-    """将单个测试计划转换为平台脚本预览。"""
+    """将同一文件中的测试计划转换为平台脚本预览。"""
 
-    def __init__(self, project_id: int, tags: list[int], mode: str | None) -> None:
+    def __init__(self, project_id: int, tags: list[int], mode: str | None, enabled_only: bool) -> None:
         """建立本次导入的树索引和报告。
 
         :param project_id: 所属应用
         :param tags: 用户脚本标签
         :param mode: 请求环境配置标识
+        :param enabled_only: 是否排除停用节点及其子树
         :return: 无
         """
         self.project_id = project_id
         self.tags = tags
         self.mode = mode
+        self.enabled_only = enabled_only
+        self.disabled_refs: set[str] = set()
         self.issues: list[dict] = []
         self.scripts: list[dict] = []
-        self.summary = dict(thread_groups=0, http_requests=0, generated_steps=0, skipped_steps=0,
+        self.summary = dict(thread_groups=0, http_requests=0, tcp_requests=0, generated_steps=0, skipped_steps=0,
                             disabled_nodes=0, unsupported_components=0)
-        self.all_components: list[_Component] = []
+        self.node_count = 0
         self.preview_size = 0
         self.path_bytes = 0
         self.scope_work = 0
@@ -189,27 +220,32 @@ class _Preview:
         self.issues.append(issue)
 
     def read_tree(self, tree: etree._Element, parent: str = "", depth: int = 0,
-                  enabled: bool = True) -> list[_Component]:
-        """按组件与子树的配对关系还原启用的组件。
+                  enabled: bool = True, parent_disabled: bool = False) -> list[_Component]:
+        """按组件与子树的配对关系还原参与转换的组件。
 
         :param tree: 当前hashTree
         :param parent: 来源父路径
         :param depth: 当前嵌套层数
-        :param enabled: 父组件是否启用
-        :return: 当前层启用的组件
+        :param enabled: 父组件是否参与转换
+        :param parent_disabled: 上级计划、线程组或控制器是否停用
+        :return: 当前层参与转换的组件
         :raises ParameterException: 组件树结构或长度无效
         """
         if depth > _MAX_TREE_DEPTH or len(tree) % 2:
             raise ParameterException(message="导入失败, JMX组件树过深或组件缺少配对的hashTree")
         result: list[_Component] = []
-        pairs = iter(tree)
-        for node, child_tree in zip(pairs, pairs):
+        # 先固定配对关系，仅启用模式下移除的节点也不再参与后续断言和附件匹配。
+        for node, child_tree in zip(tree[::2], tree[1::2]):
             if node.tag == "hashTree" or child_tree.tag != "hashTree" or not isinstance(node.tag, str):
                 raise ParameterException(message="导入失败, JMX组件与hashTree配对无效")
-            active = enabled and node.get("enabled", "true").lower() != "false"
-            if not active:
+            disabled = node.get("enabled", "true").lower() == "false"
+            if not enabled or disabled:
                 self.summary["disabled_nodes"] += 1
+            if not enabled or (self.enabled_only and disabled) or not include_jmeter_node(node, depth):
                 self.read_tree(child_tree, depth=depth + 1, enabled=False)
+                if enabled and self.enabled_only:
+                    tree.remove(node)
+                    tree.remove(child_tree)
                 continue
             name = node.get("testname") or _kind(node)
             if len(name) > 255:
@@ -218,22 +254,22 @@ class _Preview:
             self.path_bytes += len(path.encode("utf-8"))
             if len(path) > _MAX_PATH_LENGTH or self.path_bytes > _MAX_PREVIEW_BYTES:
                 raise ParameterException(message="导入失败, JMX组件路径过长，请简化组件名称或层级")
-            item = _Component(node, f"n{len(self.all_components) + 1}", path,
-                              len(etree.tostring(node, with_tail=False)))
+            self.node_count += 1
+            item = _Component(node, f"n{self.node_count}", path,
+                              len(etree.tostring(node, with_tail=False)), inactive=parent_disabled or disabled)
             item.writes = _written_names(node)
-            self.all_components.append(item)
-            item.children = self.read_tree(child_tree, path, depth + 1)
+            item.children = self.read_tree(child_tree, path, depth + 1, parent_disabled=item.inactive)
             result.append(item)
         return result
 
-    def load_variables(self, plan: _Component) -> None:
-        """收集测试计划启动时生效的用户变量及其初始化表达式。
+    def load_variables(self, components: list[_Component]) -> None:
+        """收集当前计划或线程组内的变量初值和保留名称。
 
-        :param plan: 测试计划
+        :param components: 按来源顺序排列的作用域内组件
         :return: 无
         """
-        for item in self.all_components:
-            if item is plan:
+        for item in components:
+            if item.kind == "TestPlan":
                 arguments = item.node.find("elementProp[@name='TestPlan.user_defined_variables']")
             elif item.kind == "Arguments":
                 arguments = item.node
@@ -266,7 +302,7 @@ class _Preview:
                     if template.has_functions:
                         self.function_variable_chars[key] = "".join(set(template.literal + template.output_chars))
         self.reserved.update(self.initial)
-        for item in self.all_components:
+        for item in components:
             for prop in item.node.iter():
                 self.reserved.update(_REFERENCE.findall(prop.text or ""))
             self.reserved.update(item.writes or ())
@@ -289,24 +325,33 @@ class _Preview:
             kind = item.kind
             if _is_config(kind) or kind in _LISTENERS:
                 continue
-            if kind == "HTTPSamplerProxy":
-                step, names = self.http(item, scope, available, blocked)
-                steps.append(step)
-                produced.update(names)
-            elif kind in _REFERENCES:
+            if kind in _REFERENCES:
                 self.summary["unsupported_components"] += 1
                 self.issue(item, "REFERENCE_UNSUPPORTED", "暂不转换外部引用、模块引用或模板定义", [])
                 if kind != "TestFragmentController":
                     available.clear()
+                continue
+            # 停用子树可引用上文，但它的提取、赋值和处理器不能改变后续步骤的变量来源。
+            local = available.copy() if item.disabled else available
+            if kind in {"HTTPSamplerProxy", TCP_SAMPLER}:
+                step, names = self.sampler(item, scope, local, blocked)
+                nested = [step]
             else:
-                nested, names = self.control(item, scope, available, blocked)
-                steps.extend(nested)
+                nested, names = self.control(item, scope, local, blocked)
+            if item.disabled:
+                reason = "原组件已停用，保留对应步骤并默认跳过"
+                refs = self.step_refs(nested)
+                self.disabled_refs.update(refs)
+                self.issue(item, "NODE_DISABLED", reason, refs, True)
+                self.mark_skipped(nested, reason)
+            else:
                 produced.update(names)
+            steps.extend(nested)
         return steps, produced & available
 
-    def http(self, item: _Component, scope: list[_Component], available: set[str],
-             blocked: bool) -> tuple[dict, set[str]]:
-        """转换HTTP采样器并更新后续步骤可引用的变量。
+    def sampler(self, item: _Component, scope: list[_Component], available: set[str],
+                blocked: bool) -> tuple[dict, set[str]]:
+        """转换请求采样器并更新后续步骤可引用的变量。
 
         :param item: 采样器
         :param scope: 继承的配置
@@ -319,15 +364,22 @@ class _Preview:
         self.scope_work += sum(c.size for c in scope) + len(self.stable) * 16
         if self.scope_work > _MAX_SCOPE_WORK:
             raise ParameterException(message="导入失败, 请求配置展开后过大，请拆分测试计划")
-        self.summary["http_requests"] += 1
         for modifier in scope:
             if modifier.kind.endswith("PreProcessor") or modifier.kind in {"CSVDataSet", "UserParameters", "CounterConfig"}:
                 writes = modifier.writes
                 available.difference_update(available.copy() if writes is None else writes)
         static = {key: value for key, value in self.stable.items() if key in available}
-        step, notices, produced = convert_http(item.node, [c.node for c in scope], static, available,
-                                               self.project_id, self.mode,
-                                               function_variable_chars=self.function_variable_chars)
+        modifiers = [c.node for c in scope]
+        if item.kind == TCP_SAMPLER:
+            self.summary["tcp_requests"] += 1
+            # 停用子树仅按组内初值预览目标，匹配后也不自动启用请求。
+            if item.inactive:
+                static = {key: value for key, value in self.initial.items() if "${" not in value}
+            step, notices, produced = convert_tcp(item.node, modifiers, static, available, self.project_id, self.mode)
+        else:
+            self.summary["http_requests"] += 1
+            step, notices, produced = convert_http(item.node, modifiers, static, available, self.project_id,
+                                                   self.mode, function_variable_chars=self.function_variable_chars)
         unknown = [c for c in scope if c.kind not in {"Arguments", "ConfigTestElement", "HeaderManager",
                                                       "CSVDataSet", "CounterConfig"}
                    and not c.kind.endswith(("Assertion", "Extractor", "PostProcessor", "Timer", "PreProcessor", "Manager"))]
@@ -408,6 +460,12 @@ class _Preview:
         self.charge(native)
         if reason:
             self.issue(item, "CONTROL_REVIEW", reason, [item.ref], True)
+        # 仅因保留停用请求才出现的容器也应跳过，避免空转或挤占原有启用步骤的编号。
+        if not item.disabled and self.disabled_refs.issuperset(refs):
+            reason = "所有子步骤均已停用，默认跳过此控制器"
+            self.disabled_refs.add(item.ref)
+            self.issue(item, "NODE_DISABLED", reason, [item.ref], True)
+            self.mark_skipped([native], reason)
         if native["step_type"] == AutoTestStepType.IF:
             native["branch_items"][0]["branch_children"] = children
         else:
@@ -456,22 +514,33 @@ class _Preview:
         """
         self.summary["thread_groups"] += 1
         self.error_policy = _property(group.node, "ThreadGroup.on_sample_error", "continue")
-        group_components = [*outer, *group.children]
+        group_components = [group]
+        pending = list(reversed(group.children))
+        while pending:
+            component = pending.pop()
+            # 停用处理器和子树不会在本组运行，不能据此判定组内主机变量已被改写。
+            if component.disabled:
+                continue
+            group_components.append(component)
+            pending.extend(reversed(component.children))
+        self.load_variables(group_components)
         writes: set[str] = set()
         opaque = False
-        while group_components:
-            component = group_components.pop()
+        for component in [*outer, *group_components]:
             mutated = component.writes
             if mutated is None:
                 opaque = True
             else:
                 writes.update(mutated)
-            group_components.extend(component.children)
         # 含函数的初值在每次平台脚本启动时求值；不能当作导入时已知的地址或条件常量。
         self.stable = {} if opaque else {key: val for key, val in self.initial.items()
                                          if key not in writes and "${" not in val}
         steps, _ = self.convert_level(group.children, outer, set(self.initial), False)
         refs = self.step_refs(steps)
+        if group.inactive:
+            reason = "原计划或线程组已停用，已保留脚本并默认跳过全部步骤"
+            self.issue(group, "THREAD_GROUP_DISABLED", reason, refs, True)
+            self.mark_skipped(steps, reason)
         if group.kind not in _GROUPS:
             self.summary["unsupported_components"] += 1
             reason = "当前导入版本暂不支持此线程组的调度，已提取子步骤并默认跳过，后续可补充调度配置"
@@ -487,13 +556,13 @@ class _Preview:
             or self.error_policy not in {"continue", ""}):
             self.issue(group, "THREAD_GROUP_SETTINGS", "仅生成单线程脚本，原负载、主循环、调度或错误策略需核对", refs)
         if not self.mode and refs:
-            self.issue(group, "SAVE_CONFIG_REQUIRED", "保存前请为HTTP请求选择有效的应用执行配置，默认跳过的请求也需补齐", refs)
+            self.issue(group, "SAVE_CONFIG_REQUIRED", "保存前请为HTTP和TCP请求选择有效的应用执行配置，默认跳过的请求也需补齐", refs)
         if not self.tags:
-            self.issue(group, "CASE_TAGS_REQUIRED", "保存用户脚本前请选择标签", [])
+            self.issue(group, "CASE_TAGS_REQUIRED", f"保存前请在目标应用中创建或选择{JMETER_TAG_NAME}标签", [])
         if iterations in {"0", "0.0"} or _property(group.node, "ThreadGroup.num_threads", "1") == "0":
             self.mark_skipped(steps, "原线程组设置为零次执行")
         if not steps:
-            self.issue(group, "NO_HTTP_STEPS", "此线程组没有可转换的HTTP步骤", [])
+            self.issue(group, "NO_HTTP_STEPS", "此线程组没有可转换的HTTP或TCP步骤", [])
             return
 
         node_refs = []
@@ -516,6 +585,33 @@ class _Preview:
         except ValidationError:
             raise ParameterException(message="导入失败, 脚本字段超出平台支持范围，请检查步骤名称、变量和请求配置") from None
         self.scripts.append(draft)
+
+    def plan(self, plan: _Component) -> None:
+        """继承计划级配置并按来源顺序转换独立的线程组。
+
+        :param plan: 当前测试计划
+        :return: 无
+        """
+        outer = [item for item in plan.children if _is_config(item.kind)]
+        self.initial, self.function_variable_chars, self.reserved = {}, {}, set()
+        self.load_variables([plan, *outer])
+        # 各组从同一份计划初值开始，局部同名变量和循环索引仅在当前脚本生效。
+        initial, chars, reserved = self.initial, self.function_variable_chars, self.reserved
+        first_script = len(self.scripts)
+        first_group = self.summary["thread_groups"]
+        for item in plan.children:
+            if item.kind.endswith("ThreadGroup"):
+                self.initial = initial.copy()
+                self.function_variable_chars = chars.copy()
+                self.reserved = reserved.copy()
+                self.group(item, outer)
+            elif not _is_config(item.kind) and item.kind not in _LISTENERS:
+                self.summary["unsupported_components"] += 1
+                self.issue(item, "PLAN_COMPONENT_UNSUPPORTED", "当前导入暂不支持此计划组件", [])
+        if len(self.scripts) - first_script > 1 and any("${" in value for value in initial.values()):
+            self.issue(plan, "VARIABLE_PER_SCRIPT", "线程组已拆为独立脚本，函数初值在各脚本启动时分别生成", [])
+        if self.summary["thread_groups"] == first_group:
+            self.issue(plan, "NO_THREAD_GROUP", "测试计划中没有可转换的线程组", [])
 
     @staticmethod
     def unique_name(name: str, used: set[str], index: int) -> str:
@@ -547,6 +643,23 @@ def import_jmeter_preview(content: bytes, case_project: int, case_tags: list[int
     :return: scripts为脚本草稿，issues为转换提示，summary为数量统计
     :raises ParameterException: 文件大小或测试计划格式无效
     """
+    preview, _ = parse_jmeter_document(content, case_project, case_tags, request_config_mode, enabled_only=False)
+    return preview
+
+
+def parse_jmeter_document(
+    content: bytes, case_project: int, case_tags: list[int], request_config_mode: str | None, *, enabled_only: bool,
+) -> tuple[dict, etree._Element]:
+    """生成脚本预览并保留同一棵已验证的来源树。
+
+    :param content: 上传文件字节
+    :param case_project: 所属应用
+    :param case_tags: 用户脚本标签
+    :param request_config_mode: HTTP环境配置标识
+    :param enabled_only: 是否排除停用节点及其子树
+    :return: 脚本预览及用于核对断言和附件的来源树
+    :raises ParameterException: 文件大小或测试计划格式无效
+    """
     if not content or len(content) > JMX_MAX_BYTES:
         raise ParameterException(message="导入失败, JMX文件为空或超过8 MiB")
     parser = etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False, huge_tree=False,
@@ -559,24 +672,13 @@ def import_jmeter_preview(content: bytes, case_project: int, case_tags: list[int
         raise ParameterException(message="导入失败, 文件必须是无DTD的JMeter测试计划")
     if len(root) != 1 or root[0].tag != "hashTree" or sum(1 for _ in root.iter()) > _MAX_ELEMENTS:
         raise ParameterException(message="导入失败, JMX根组件结构无效或节点过多")
-    preview = _Preview(case_project, case_tags, request_config_mode)
+    preview = _Preview(case_project, case_tags, request_config_mode, enabled_only)
     plans = preview.read_tree(root[0])
-    if len(plans) != 1 or plans[0].kind != "TestPlan":
-        raise ParameterException(message="导入失败, 文件必须包含一个启用的测试计划")
-    plan = plans[0]
-    preview.load_variables(plan)
-    outer = [item for item in plan.children if _is_config(item.kind)]
-    for item in plan.children:
-        if item.kind in _GROUPS or item.kind.endswith("ThreadGroup"):
-            preview.group(item, outer)
-        elif not _is_config(item.kind) and item.kind not in _LISTENERS:
-            preview.summary["unsupported_components"] += 1
-            preview.issue(item, "PLAN_COMPONENT_UNSUPPORTED", "当前导入暂不支持此计划组件", [])
-    if len(preview.scripts) > 1 and any("${" in value for value in preview.initial.values()):
-        preview.issue(plan, "VARIABLE_PER_SCRIPT", "线程组已拆为独立脚本，函数初值在各脚本启动时分别生成", [])
-    if not preview.summary["thread_groups"]:
-        preview.issue(plan, "NO_THREAD_GROUP", "测试计划中没有可转换的已启用标准线程组", [])
-    return dict(scripts=preview.scripts, issues=preview.issues, summary=preview.summary)
+    if not plans or any(item.kind != "TestPlan" for item in plans):
+        raise ParameterException(message="导入失败, 根组件必须是测试计划")
+    for plan in plans:
+        preview.plan(plan)
+    return dict(scripts=preview.scripts, issues=preview.issues, summary=preview.summary), root
 
 
 async def validate_jmeter_import_target(

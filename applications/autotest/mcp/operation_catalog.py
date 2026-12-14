@@ -14,7 +14,7 @@ CATALOGS = {
         "project/search",
         "project_name",
         "project_id",
-        ("project_id", "project_name", "project_code"),
+        ("project_id", "project_name", "project_mark", "project_code"),
     ),
     "environments": (
         "env/search_page",
@@ -48,7 +48,7 @@ CATALOGS = {
         "task/search",
         "task_name",
         "task_project",
-        ("task_id", "task_code", "task_name", "task_project", "task_enabled", "last_execute_state"),
+        ("task_id", "task_code", "task_name", "task_project", "task_enabled", "devops_publish_run", "last_execute_state"),
     ),
 }
 CATALOGS["assets"] = CATALOGS["cases"]
@@ -59,6 +59,7 @@ TREE_FIELDS = (
     "step_type",
     "step_is_skipped",
     "request_method",
+    "request_args_type",
     "request_config_mode",
     "request_project_id",
     "loop_mode",
@@ -242,6 +243,8 @@ async def context_query(args: dict, ctx: Any) -> dict:
             "kind": kind,
             **pick(case, CATALOGS["cases"][3]),
             "inputs": entries,
+            "uploads": (publication or {}).get("uploads", []),
+            **pick(publication or {}, ("operator",)),
             **datasets,
             **page_items(tree_summary(tree, args.get("step_id")), args),
         }

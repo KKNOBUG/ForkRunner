@@ -1,13 +1,15 @@
 """将已有JMX解析器的预览适配为可追溯的MCP草稿。"""
 
 import re
-from typing import Any
+from typing import Any, get_args
 from urllib.parse import urlsplit
 
 from lxml import etree
 
-from applications.autotest.services.autotest_jmeter_import import import_jmeter_preview
+from applications.autotest.services.autotest_jmeter_import import include_jmeter_node, parse_jmeter_document
 from core.exceptions import ParameterException
+from .draft_environment import request_origin
+from .draft_schema import Http, Tcp
 from .errors import ToolError
 from .import_result import Conversion, sensitive_name
 from .import_csv import csv_inventory
@@ -20,6 +22,7 @@ _SOURCES = {
     "request headers": "request_headers",
 }
 _FORM = "x-www-form-urlencoded"
+_DRAFT_METHODS = get_args(Http.model_fields["method"].annotation)
 _KEY = re.compile(r"[a-zA-Z][A-Za-z_0-9]{0,63}\Z")
 _CALL = re.compile(
     r"\$\{(generate_(?:uuid|datetime_milliseconds|datetime|random_int|random_string|epoch_milliseconds))\("
@@ -45,6 +48,10 @@ def _field(value: Any, field: str, source: dict, key: str, result: Conversion) -
             source, "config_needed", "SECRET_INPUT", "凭证字段需从受控配置补齐", [key], field_path=field
         )
         return ""
+    if isinstance(value, dict):
+        return {name: _field(child, f"{field}/{name}", source, key, result) for name, child in value.items()}
+    if isinstance(value, list):
+        return [_field(child, f"{field}/{i}", source, key, result) for i, child in enumerate(value)]
     if isinstance(value, str):
         for index, match in enumerate(_CALL.finditer(value)):
             result.record(
@@ -56,7 +63,7 @@ def _field(value: Any, field: str, source: dict, key: str, result: Conversion) -
                 field_path=field,
                 occurrence_index=index,
                 native_call=match[1],
-                rule_version="jmeter-native-1",
+                rule_version="jmeter-native-2",
                 evaluation={"when": "case_start" if field.startswith("session_variables/") else "field_read"},
                 result_type="string",
             )
@@ -72,10 +79,9 @@ def _step(native: dict, refs: dict, prefix: str, result: Conversion) -> dict:
     :param result: 转换清单
     :return: 步骤定义
     """
-    number = native["step_no"]
-    ref = refs[number]
+    ref = refs[native["step_no"]]
     source = {"tree_path": ref["source_path"], "node_ref": ref["node_ref"]}
-    key = f"{prefix}_step_{number}"
+    key = ref["step_key"]
     step = {"step_key": key, "name": native["step_name"], "skipped": bool(native.get("step_is_skipped"))}
     kind = native["step_type"]
     if kind == "循环结构":
@@ -91,9 +97,13 @@ def _step(native: dict, refs: dict, prefix: str, result: Conversion) -> dict:
             "key_var": "loop_key",
             "value_var": "loop_value",
         }
+        loop = {dest: native[src] for dest, src in mapped.items() if native.get(src) is not None}
+        # 原生步骤用字符串保存次数，草稿用整数区分固定次数和运行时表达式。
+        if "count" in loop and loop["count"].isdigit():
+            loop["count"] = int(loop["count"])
         step.update(
             kind="loop",
-            loop={dest: native[src] for dest, src in mapped.items() if native.get(src) is not None},
+            loop=loop,
             children=[_step(item, refs, prefix, result) for item in native.get("children", [])],
         )
     elif kind == "条件分支":
@@ -108,27 +118,42 @@ def _step(native: dict, refs: dict, prefix: str, result: Conversion) -> dict:
                 }
             )
         step.update(kind="if", branches=branches)
+    elif kind == "TCP请求":
+        tcp = {field: native[field] for field in Tcp.model_fields if field in native}
+        body_field = "request_body" if tcp["request_args_type"] == "json" else "request_text"
+        tcp[body_field] = _field(tcp[body_field], "body", source, key, result)
+        step.update(kind="tcp", project_id=native["request_project_id"], tcp=tcp)
     elif kind == "HTTP请求":
         url = native.get("request_url") or "/"
         try:
             parts = urlsplit(url)
-            if parts.username or parts.password or parts.query or parts.fragment:
+            if parts.query or parts.fragment:
                 raise ValueError
-        except ValueError:
+            # 运行时主机不能参与静态匹配，保留路径并让用户选择或补充环境。
+            if "${" in parts.netloc and parts.hostname and "@" not in parts.netloc:
+                url = parts.path or "/"
+            request_origin({"url": url})
+        except (ValueError, ToolError):
             url = "/"
             result.record(
                 source,
                 "config_needed",
                 "URL_CONFIGURATION",
-                "需去除内嵌凭证或拆分查询参数后核对目标地址",
+                "请核对请求地址，去除内嵌凭证并单独填写查询参数",
                 [key],
             )
-        req = {"method": native.get("request_method", "GET"), "url": url, "body_kind": "none"}
+        req = {"method": native.get("request_method"), "url": url, "body_kind": "none"}
         for name, target in (("request_header", "headers"), ("request_params", "query")):
             req[target] = {
                 row["key"]: _field(row["value"], target + "/" + row["key"], source, key, result)
                 for row in native.get(name) or []
             }
+        # 传输层根据绑定地址设置主机和连接，不能沿用导出时的目标主机。
+        transport = [key for key in req["headers"] if key.lower() in {"host", "connection"}]
+        if transport:
+            for header in transport:
+                del req["headers"][header]
+            result.record(source, "changed", "HTTP_TRANSPORT_HEADERS", "主机和连接头由平台客户端设置", [key])
         if native.get("request_args_type") == _FORM:
             req.update(
                 body_kind="form_urlencoded",
@@ -140,8 +165,11 @@ def _step(native: dict, refs: dict, prefix: str, result: Conversion) -> dict:
                     for row in native.get("request_form_urlencoded") or []
                 ],
             )
+        elif native.get("request_body") is not None:
+            req.update(body_kind="json", body=_field(native["request_body"], "body", source, key, result))
         elif native.get("request_text") is not None:
-            req.update(body_kind="text", body=_field(native["request_text"], "body", source, key, result))
+            kind = "xml" if native.get("request_args_type") == "xml" else "text"
+            req.update(body_kind=kind, body=_field(native["request_text"], "body", source, key, result))
         rules = [
             {
                 "assertion_key": "http_min",
@@ -176,39 +204,68 @@ def _step(native: dict, refs: dict, prefix: str, result: Conversion) -> dict:
                 )
             else:
                 result.record(source, "unsupported", "VARIABLE_NAME", "提取变量名超出草稿稳定键范围", [key])
-        step.update(kind="http", request=req, extracts=extracts, assertions=rules)
+        step.update(kind="http", extracts=extracts, assertions=rules)
+        if req["method"] in _DRAFT_METHODS:
+            step["request"] = req
+        else:
+            # 原生支持的部分方法无法写入草稿，保留待补步骤，避免改成其他方法或拒绝整份文件。
+            step["skipped"] = True
+            result.record(source, "unsupported", "JMX_HTTP_METHOD", "草稿暂不支持此请求方法，请补充请求后启用", [key])
     else:
         raise ToolError("INVALID_ARGUMENT", "导入失败, 预览含当前草稿尚未支持的步骤类型", source)
-    result.record(source, "mapped", "JMX_NODE", "已转换启用的来源节点", [key], script_key=prefix, step_key=key)
+    result.record(source, "mapped", "JMX_NODE", "已转换来源节点", [key], script_key=prefix, step_key=key)
     return step
 
 
-def _literal_status_rules(root: etree._Element) -> dict[str, list[int]]:
-    """定位直接挂在采样器下且可逐条保持语义的状态等值断言。
+def _sampler_rules(root: etree._Element) -> tuple[dict[str, list[int]], dict[str, str], set[str]]:
+    """按原生节点编号定位状态断言、路径存在断言和调试采样器。
 
     :param root: 已验证的计划
-    :return: 原生采样器节点标识与等值状态码
+    :return: 状态码映射、路径映射与调试节点集合
     """
     refs = {}
+    existence = {}
+    debug = set()
     next_index = 0
 
-    def visit(tree: etree._Element, inherited: bool) -> None:
-        """按原生解析器的启用顺序定位状态断言。
+    def visit(tree: etree._Element, inherited: bool, depth: int, inherited_json: bool) -> None:
+        """按原生预览的组件编号定位状态断言。
 
         :param tree: 配对的组件与子树
         :param inherited: 祖先是否还有作用域内的响应断言
+        :param depth: 从测试计划开始的层级
+        :param inherited_json: 祖先是否配置了JSON断言
         :return: 无
         """
         nonlocal next_index
         pairs = [
             (node, child)
             for node, child in zip(tree[::2], tree[1::2])
-            if node.get("enabled", "true").lower() != "false"
+            if include_jmeter_node(node, depth)
         ]
         scoped = inherited or any(node.tag == "ResponseAssertion" for node, _ in pairs)
+        scoped_json = inherited_json or any(node.tag == "JSONPathAssertion" for node, _ in pairs)
         for node, child in pairs:
             next_index += 1
             ref = f"n{next_index}"
+            if node.tag == "DebugSampler" and not len(child):
+                debug.add(ref)
+            if node.tag == "HTTPSamplerProxy" and not scoped_json:
+                rules = [
+                    r for r in child[::2]
+                    if r.tag == "JSONPathAssertion" and r.get("enabled", "true").lower() != "false"
+                ]
+                if len(rules) == 1:
+                    props = {p.get("name"): p.text or "" for p in rules[0]}
+                    path = props.get("JSON_PATH", "")
+                    if (
+                        props.get("JSONVALIDATION") == "false"
+                        and props.get("INVERT", "false") == props.get("EXPECT_NULL", "false") == "false"
+                        and props.get("Sample.scope", "parent") in {"", "parent"}
+                        and len(path) <= 512
+                        and re.fullmatch(r"\$(?:\.[A-Za-z_][A-Za-z0-9_]*|\[\d+\])+", path)
+                    ):
+                        existence[ref] = path
             if node.tag == "HTTPSamplerProxy" and not scoped:
                 statuses = []
                 for rule in child[::2]:
@@ -229,10 +286,10 @@ def _literal_status_rules(root: etree._Element) -> dict[str, list[int]]:
                 else:
                     if statuses:
                         refs[ref] = statuses
-            visit(child, scoped)
+            visit(child, scoped, depth + 1, scoped_json)
 
-    visit(root[0], False)
-    return refs
+    visit(root[0], False, 0, False)
+    return refs, existence, debug
 
 
 def _reference_bindings(
@@ -256,6 +313,12 @@ def _reference_bindings(
         if step.get("skipped"):
             continue
         key = step["step_key"]
+        if step["kind"] == "tcp":
+            # TCP响应由原生文本提取器写入变量池，后续同名引用不能再绑定到此前的HTTP来源。
+            for rule in step["tcp"].get("extract_variables", []):
+                available.pop(rule["name"], None)
+                written.add(rule["name"])
+            continue
         if step["kind"] != "http":
             children = (
                 [step["children"]]
@@ -281,7 +344,7 @@ def _reference_bindings(
                 binding = {
                     "binding_key": binding_key,
                     "origin": "source",
-                    "decision": "proposed",
+                    "decision": "selected",
                     "value_type": "string",
                     "from": source,
                     "to": {"script_key": script_key, "step_key": key, "part": part, "path": path},
@@ -289,9 +352,9 @@ def _reference_bindings(
                 result.bindings.append(binding)
                 result.record(
                     refs[key],
-                    "config_needed",
-                    "OUTPUT_TYPE_REQUIRED",
-                    "已定位前序提取变量，请确认传入请求的标量类型",
+                    "mapped",
+                    "JMX_TEXT_BINDING",
+                    "保留原请求头或查询参数对上游提取变量的文本引用",
                     [source["step_key"], key],
                     binding_key=binding_key,
                     field_path=path,
@@ -308,8 +371,30 @@ def _reference_bindings(
     return written
 
 
+def _tcp_numbers(steps: list[dict]) -> set[int]:
+    """标出TCP请求及仅因支持TCP才生成的控制器序号。
+
+    :param steps: 当前层的原生步骤
+    :return: 不占用历史HTTP编号的步骤序号
+    """
+    numbers = set()
+    for step in steps:
+        if step["step_type"] == "TCP请求":
+            numbers.add(step["step_no"])
+            continue
+        children = step.get("children") or [
+            child for branch in step.get("branch_items", []) for child in branch["branch_children"]
+        ]
+        if children:
+            numbers.update(_tcp_numbers(children))
+            if all(child["step_no"] in numbers for child in children):
+                numbers.add(step["step_no"])
+    return numbers
+
+
 def convert_jmeter(
-    content: bytes, project: int, files: dict[str, tuple[str, bytes]], result: Conversion
+    content: bytes, project: int, files: dict[str, tuple[str, bytes]], result: Conversion,
+    *, enabled_only: bool = False,
 ) -> None:
     """复用平台JMX转换并生成来源清单。
 
@@ -317,31 +402,58 @@ def convert_jmeter(
     :param project: 所属应用
     :param files: 上传附件
     :param result: 转换结果
+    :param enabled_only: 仅导入启用的线程组和组件
     :return: 无
     :raises ToolError: 文件无效
     """
     try:
-        preview = import_jmeter_preview(content, project, [], None)
+        preview, root = parse_jmeter_document(content, project, [], None, enabled_only=enabled_only)
     except ParameterException as error:
         raise ToolError("INVALID_ARGUMENT", error.message) from None
-    root = etree.fromstring(
-        content,
-        etree.XMLParser(
-            resolve_entities=False,
-            load_dtd=False,
-            no_network=True,
-            huge_tree=False,
-            remove_comments=True,
-            remove_pis=True,
-        ),
-    )
-    status_rules = _literal_status_rules(root)
+    if enabled_only and preview["summary"]["disabled_nodes"]:
+        result.record({}, "mapped", "DISABLED_EXCLUDED", "已按导入选项排除停用节点及其子树", [])
+    status_rules, existence, debug = _sampler_rules(root)
+    references = set(re.findall(r"\$\{([^{}]+)\}", etree.tostring(root, encoding="unicode")))
     refs_to_keys = {}
     steps_by_key = {}
+    # 旧草稿只按启用组编号，停用组使用独立键，补传附件时才能对齐原脚本。
+    disabled_refs = {
+        ref for issue in preview["issues"] if issue["code"] == "THREAD_GROUP_DISABLED"
+        for ref in issue["affected_step_refs"]
+    }
+    disabled_steps = {
+        ref for issue in preview["issues"] if issue["code"] == "NODE_DISABLED"
+        for ref in issue["affected_step_refs"]
+    }
+    active_index = 0
+    original_index = 0
     for index, original in enumerate(preview["scripts"], 1):
-        prefix = f"jmx_{result.source_prefix}{index}"
-        refs = {ref["step_no"]: ref for ref in original["node_refs"]}
-        refs_to_keys.update({r["node_ref"]: f"{prefix}_step_{n}" for n, r in refs.items()})
+        tcp_numbers = _tcp_numbers(original["steps"])
+        prior = [ref for ref in original["node_refs"] if ref["step_no"] not in tcp_numbers]
+        if prior:
+            original_index += 1
+        if not prior:
+            prefix = f"jmx_{result.source_prefix}tcp_{index}"
+        elif prior[0]["node_ref"] in disabled_refs or all(ref["node_ref"] in disabled_steps for ref in prior):
+            prefix = f"jmx_{result.source_prefix}disabled_{original_index}"
+        else:
+            active_index += 1
+            prefix = f"jmx_{result.source_prefix}{active_index}"
+        # 插入停用子树时保留原有步骤键，避免补传附件时把用户修订合并到其他请求。
+        refs = {}
+        active_number = 0
+        tcp_number = 0
+        for ref in original["node_refs"]:
+            if ref["step_no"] in tcp_numbers:
+                tcp_number += 1
+                key = f"{prefix}_tcp_{tcp_number}"
+            elif ref["node_ref"] in disabled_steps:
+                key = f"{prefix}_off_{ref['step_no'] - tcp_number}"
+            else:
+                active_number += 1
+                key = f"{prefix}_step_{active_number}"
+            refs[ref["step_no"]] = {**ref, "step_key": key}
+            refs_to_keys[ref["node_ref"]] = key
         source = {"tree_path": original["source_path"]}
         variables = []
         for var in original["case"].get("session_variables") or []:
@@ -354,8 +466,10 @@ def convert_jmeter(
                         ),
                     }
                 )
-            else:
+            elif var["key"] in references:
                 result.record(source, "unsupported", "VARIABLE_NAME", "初始变量名超出草稿稳定键范围", [prefix])
+            else:
+                result.record(source, "changed", "UNUSED_VARIABLE", "已略过无直接引用且名称不合规的初始变量", [prefix])
         result.scripts.append(
             {
                 "script_key": prefix,
@@ -367,8 +481,8 @@ def convert_jmeter(
             }
         )
         locations = {
-            f"{prefix}_step_{n}": {"tree_path": ref["source_path"], "node_ref": ref["node_ref"]}
-            for n, ref in refs.items()
+            ref["step_key"]: {"tree_path": ref["source_path"], "node_ref": ref["node_ref"]}
+            for ref in refs.values()
         }
         _reference_bindings(prefix, result.scripts[-1]["steps"], {}, locations, result)
     pending = [step for script in result.scripts for step in script["steps"]]
@@ -393,7 +507,21 @@ def convert_jmeter(
                 )
     csv_issues = csv_inventory(root, files, result, preview["issues"])
     for index, issue in enumerate(preview["issues"]):
-        if index in csv_issues:
+        # 草稿阶段会按原用户权限匹配地址并生成具体问题。
+        if index in csv_issues or issue["code"] in {"SAVE_CONFIG_REQUIRED", "RELATIVE_URL", "CASE_TAGS_REQUIRED"}:
+            continue
+        ref = issue["node_ref"]
+        location = {"tree_path": issue["source_path"], "node_ref": ref}
+        if issue["code"] == "COMPONENT_UNSUPPORTED" and ref in debug:
+            result.record(location, "changed", "DEBUG_SAMPLER_SKIPPED", "已略过仅用于查看变量的调试采样器", [])
+            continue
+        if issue["code"] == "JSON_ASSERTION_UNSUPPORTED" and ref in existence and refs_to_keys.get(ref) in steps_by_key:
+            # 原生管线在路径未命中时直接判失败；命中时允许任意值，包括空串和null。
+            steps_by_key[refs_to_keys[ref]]["assertions"].append({
+                "assertion_key": "json_path_exists", "source": "response_json", "expr": existence[ref],
+                "op": "不属于集合", "expected": "[]",
+            })
+            result.record(location, "mapped", "JSON_PATH_EXISTS", "已转换JSON路径存在性断言", [refs_to_keys[ref]])
             continue
         if (
             issue["code"] == "HTTP_SCOPE_UNSUPPORTED"
@@ -409,8 +537,8 @@ def convert_jmeter(
             )
             continue
         category = "unsupported" if issue["must_skip"] or "UNSUPPORTED" in issue["code"] else "changed"
-        if issue["code"] in {"SAVE_CONFIG_REQUIRED", "CASE_TAGS_REQUIRED", "RELATIVE_URL"}:
-            category = "config_needed"
+        if issue["code"] in {"THREAD_GROUP_DISABLED", "NODE_DISABLED"}:
+            category = "changed"
         result.record(
             {"tree_path": issue["source_path"], "node_ref": issue["node_ref"]},
             category,

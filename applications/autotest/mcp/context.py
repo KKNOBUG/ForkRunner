@@ -52,6 +52,7 @@ class PlatformContext:
         self.client = client
         self.public_url = public_url
         self.user_id: int
+        self.username: str
         self.store: StateStore
         self.token_version: int | None = None
         self.routes: set[str] | None = None
@@ -83,6 +84,7 @@ class PlatformContext:
         """
         if not (
             path.startswith("/yk/autotest/") or path in {"/yk/user/get_userinfo", "/yk/user/get_user_routers"}
+            or (method == "POST" and path == "/yk/user/login")
         ):
             raise ToolError("INVALID_ARGUMENT", "调用失败, 平台路由无效")
         if any(symbol in path for symbol in ("..", "//", "?", "#", "%", "\\")):
@@ -212,6 +214,7 @@ async def platform_context(token: str) -> AsyncIterator[PlatformContext]:
         if not isinstance(info, dict) or type(info.get("user_id")) is not int or info["user_id"] <= 0:
             raise ToolError("UNAUTHENTICATED", "鉴权失败, 无法确认平台账号")
         ctx.user_id = info["user_id"]
+        ctx.username = (info.get("username") or "").strip()
         ctx.token_version = info.get("token_version")
         ctx.store = user_store(ctx.user_id)
         yield ctx

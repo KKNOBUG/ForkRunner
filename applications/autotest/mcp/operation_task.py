@@ -157,9 +157,12 @@ def task_config_hash(task: AutoTestTaskModel | dict) -> str:
     :param task: 任务记录或原生查询结果
     :return: 配置摘要
     """
-    return digest(
-        {key: task.get(key) if isinstance(task, dict) else getattr(task, key) for key in TASK_CONFIG_FIELDS}
-    )
+    fields = {key: task.get(key) if isinstance(task, dict) else getattr(task, key) for key in TASK_CONFIG_FIELDS}
+    # 缺省关闭时保持旧任务摘要，开启发布触发后必须重新确认执行范围。
+    publish = task.get("devops_publish_run") if isinstance(task, dict) else task.devops_publish_run
+    if publish:
+        fields["devops_publish_run"] = True
+    return digest(fields)
 
 
 async def execute_task_snapshot(
@@ -250,12 +253,50 @@ async def enable_task(user: User, task_id: int, expected: str, grant: dict) -> d
     }
 
 
+async def _execution_user(
+    task: AutoTestTaskModel, actor: str | None, manual_request: dict | None, automated: bool, publish: bool
+) -> User:
+    """核验受托任务的执行主体及当前授权。
+
+    :param task: 已抢占的原生任务
+    :param actor: 手工触发账号
+    :param manual_request: 手工执行委托
+    :param automated: 是否使用已确认的调度授权
+    :param publish: 是否由DevOps发布触发
+    :return: 仍有执行权限的用户
+    :raises ToolError: 任务未授权或执行权限已失效
+
+    单次调用，仅用于主干解耦，无复用意图
+    """
+    delegation = (task.reserve_2 or {}).get(DELEGATION)
+    if publish and not task.devops_publish_run:
+        raise ToolError("FORBIDDEN", "执行失败, 任务未开启DevOps发布触发")
+    if automated and not delegation:
+        raise ToolError("FORBIDDEN", "执行失败, 此任务尚未绑定有效调度授权")
+    subject = delegation if automated else manual_request
+    query = {} if automated else {"username__iexact": actor}
+    if subject:
+        query.update(id=subject["user_id"], token_version=subject["token_version"])
+    user = await User.filter(state__not=1, **query).first()
+    if user is None or (automated and not task.task_enabled):
+        raise ToolError("FORBIDDEN", "执行失败, 已停用任务或执行授权已失效")
+    if subject:
+        grant = subject.get("grant" if automated else "delegation")
+        if not grant or not await schedule_grant_valid(grant, user.id):
+            raise ToolError("FORBIDDEN", "执行失败, 受托授权已撤销")
+    if publish:
+        await require_route(user, "POST", "task/run")
+    return user
+
+
 async def delegated_batch(
     task: AutoTestTaskModel,
     report_type: AutoTestReportType,
     actor: str | None,
     scheduled_for: str | None,
     manual_request: dict | None = None,
+    *,
+    batch_code: str | None = None,
 ) -> dict:
     """对受托任务重新校验权限并执行冻结的脚本。
 
@@ -264,31 +305,26 @@ async def delegated_batch(
     :param actor: 手工触发账号
     :param scheduled_for: Beat扫描得到的触发时刻
     :param manual_request: 入队时的手动执行主体与预期摘要
+    :param batch_code: DevOps发布触发时为报告预分配的批次标识
     :return: 原生任务所需的批次汇总
+    :raises ToolError: 执行授权失效或任务定义已改变
     """
     delegation = (task.reserve_2 or {}).get(DELEGATION) or {}
     scheduled = report_type == AutoTestReportType.SCHEDULE_EXEC
-    if scheduled and not delegation:
-        raise ToolError("FORBIDDEN", "执行失败, 此任务尚未绑定有效调度授权")
-    query = (
-        {"id": delegation["user_id"], "token_version": delegation["token_version"]}
-        if scheduled
-        else {"username__iexact": actor}
+    publish = (
+        report_type == AutoTestReportType.ASYNC_EXEC
+        and batch_code is not None
+        and actor is None
+        and manual_request is None
     )
-    if manual_request:
-        query.update(id=manual_request["user_id"], token_version=manual_request["token_version"])
-    user = await User.filter(state__not=1, **query).first()
-    if user is None or (scheduled and not task.task_enabled):
-        raise ToolError("FORBIDDEN", "执行失败, 已停用任务或执行授权已失效")
-    grant = delegation.get("grant") if scheduled else (manual_request or {}).get("delegation")
-    if (scheduled or manual_request) and (not grant or not await schedule_grant_valid(grant, user.id)):
-        raise ToolError("FORBIDDEN", "执行失败, 受托授权已撤销")
-    info, snapshots = await task_snapshot(user, task, "start" if scheduled else "run")
+    automated = scheduled or publish
+    user = await _execution_user(task, actor, manual_request, automated, publish)
+    info, snapshots = await task_snapshot(user, task, "start" if automated else "run")
     if manual_request and info["definition_hash"] != manual_request["definition_hash"]:
         raise ToolError("PLAN_STALE", "执行失败, 已确认的任务定义已改变")
+    if automated and (info["definition_hash"] != delegation["definition_hash"] or (scheduled and not scheduled_for)):
+        raise ToolError("PLAN_STALE", "执行失败, 到期计划或脚本定义已改变")
     if scheduled:
-        if not scheduled_for or info["definition_hash"] != delegation["definition_hash"]:
-            raise ToolError("PLAN_STALE", "执行失败, 到期计划或脚本定义已改变")
         async with in_transaction():
             fresh = (
                 await AutoTestTaskModel.filter(id=task.id, state=0, task_enabled=True)
@@ -302,8 +338,11 @@ async def delegated_batch(
             await fresh.save(update_fields=["reserve_2"])
     if manual_request:
         return await execute_task_snapshot(task, snapshots, report_type, manual_request["batch_code"])
-    # 计划触发与页面手动触发也登记可按run_id精确恢复的运行。
-    batch = digest([task.task_code, scheduled_for])[:40] if scheduled else uuid4().hex
+    # 发布批次与外部回执一致，且不消费定时调度的触发时刻。
+    if scheduled:
+        batch = digest([task.task_code, scheduled_for])[:40]
+    else:
+        batch = batch_code if publish else uuid4().hex
     store = user_store(user.id)
     receipt = {
         "run_id": batch,

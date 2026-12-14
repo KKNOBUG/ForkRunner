@@ -7,6 +7,8 @@ from urllib.parse import parse_qsl, quote, unquote_plus, urlsplit
 from lxml import etree
 
 from applications.autotest.services.autotest_jmeter_functions import parse_jmeter_template
+from applications.autotest.services.autotest_request_body import detect_request_body
+from common.xml_utils import XmlUtils
 from applications.autotest.services.autotest_runtime.protocol_http import encode_http_header_values
 from enums import AutoTestReqArgsType, AutoTestStepType, HTTPMethod
 
@@ -189,9 +191,7 @@ def _request_arguments(step: dict[str, Any], elements: list[etree._Element], set
     elif rows and method in {"HEAD", "TRACE", "CONNECT"}:
         issues.append(("HTTP_METHOD_BODY", "原方法使用独立参数，平台请求方法与载荷需要人工确认。", True))
     elif rows and (body_raw or all(not row["key"] for row in rows)):
-        # RAW保留换行、前导零和模板原文，交给平台运行期解析变量。
-        step.update(request_args_type=AutoTestReqArgsType.RAW.value,
-                    request_text="".join(row["value"] for row in rows))
+        step["request_text"] = "".join(row["value"] for row in rows)
         if any(_property(arg, "HTTPArgument.always_encode") == "true" for arg in args):
             issues.append(("RAW_ARGUMENT_ENCODING", "原始正文分段要求URL编码，请核对实际发送内容。", True))
     elif rows:
@@ -314,6 +314,63 @@ def _request_value(source: str, available_names: set[str], issues: list[Issue], 
     return template.converted if raw else template.as_text()
 
 
+def convert_request_body(
+    step: dict, body: str, available_names: set[str], issues: list[Issue],
+) -> None:
+    """按实际类型转换JMeter的HTTP和TCP报文模板。
+
+    :param step: 待填写的原生步骤
+    :param body: 原始正文
+    :param available_names: 已有变量
+    :param issues: 转换诊断
+    :return: 无
+    """
+    kind, content = detect_request_body(body)
+    step["request_args_type"] = kind
+
+    def convert_json(value: Any) -> Any:
+        """按JSON叶子转换函数并保留数字、布尔值与空值。
+
+        :param value: 当前字段值
+        :return: 转换后的字段值
+        """
+        if isinstance(value, dict):
+            return {key: convert_json(child) for key, child in value.items()}
+        if isinstance(value, list):
+            return [convert_json(child) for child in value]
+        if isinstance(value, str) and "${" in value:
+            return _request_value(value, available_names, issues, {})
+        return value
+
+    def convert_segment(segment: str, kind: str, quote: str | None) -> str:
+        """按XML执行器的求值范围转换文本和属性值。
+
+        :param segment: 原始片段
+        :param kind: XML片段类型
+        :param quote: 属性引号
+        :return: 保留拼接语义的片段
+        """
+        if "${" not in segment:
+            return segment
+        if kind == XmlUtils.SEGMENT_CDATA:
+            text = _request_value(segment[9:-3], available_names, issues, {})
+            return f"<![CDATA[{text}]]>"
+        return _request_value(segment, available_names, issues, {})
+
+    if kind == AutoTestReqArgsType.JSON.value:
+        step["request_body"] = convert_json(content)
+    elif kind == AutoTestReqArgsType.XML.value:
+        step["request_text"] = XmlUtils.replace_text_segments(body, convert_segment)
+    else:
+        protocol = "TCP" if step["step_type"] == AutoTestStepType.TCP.value else "HTTP"
+        source = body.lstrip("\ufeff \r\n\t")
+        if source.startswith("<"):
+            issues.append((f"{protocol}_XML_REVIEW", "XML报文格式不完整或包含文档类型声明，已保留原文，请核对后启用", True))
+        elif source.startswith(("{", "[")):
+            issues.append((f"{protocol}_JSON_REVIEW", "正文无法无损转换为JSON对象，已保留原文，请核对报文格式", False))
+        step["request_text"] = _request_value(body, available_names, issues, {}, raw=True)
+
+
 def convert_http(node: etree._Element, scope: list[etree._Element], variables: dict[str, str],
                  available_names: set[str], project_id: int, config_mode: str | None, *,
                  function_variable_chars: dict[str, str] | None = None
@@ -350,7 +407,7 @@ def convert_http(node: etree._Element, scope: list[etree._Element], variables: d
     _sampler_options(elements, settings, issues)
     names = available_names | variables.keys()
     if "request_text" in step:
-        step["request_text"] = _request_value(step["request_text"], names, issues, function_variable_chars, raw=True)
+        convert_request_body(step, step.pop("request_text"), names, issues)
     for field in ("request_header", "request_params", "request_form_urlencoded"):
         for row in step.get(field, []):
             row["value"] = _request_value(row["value"], names, issues, function_variable_chars,

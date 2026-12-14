@@ -2,7 +2,29 @@
 
 ScriptRunner MCP 把平台上的接口、脚本、任务和报告接到支持 MCP 的 Agent。用户用自然语言描述目标，Agent 通过结构化工具查询资产、编排步骤、补提取和断言，或提交真实执行。Python 与 JMeter 导入也会生成可接手的草稿。用户可以先检查转换结果，再发布到平台的脚本管理页。
 
-多人共用网关时，每位用户用自己的平台账号完成 HTTP OAuth 授权。正式脚本的发布回执、脚本列表与详情中的 `created_user` 来自平台保存的创建人。个人 stdio 客户端使用自己的令牌；多人共享同一平台令牌时，平台只能识别该令牌所属账号。
+平台账号决定访问权限和正式脚本的创建人 `created_user`。第三方平台无法区分实际操作人时，MCP 会在首次写入前让 Agent 询问本次工号。用户自报的工号未经核验，只记录在 MCP 来源信息中。共享账号下的用户仍共用该账号的可见范围和草稿，工号不提供数据隔离。
+
+## 何时询问工号
+
+| 连接方式 | 工号处理 |
+| --- | --- |
+| 个人 HTTP OAuth | 使用默认的 `applications.autotest.mcp.http:create_app`。能够识别个人账号时免问，不能用工号覆盖平台身份 |
+| 第三方平台共用一个 HTTP 授权账号 | 将下方 Uvicorn 命令的工厂名改成 `applications.autotest.mcp.http:create_shared_app`。保留 OAuth 鉴权，逐次追问实际操作人的工号 |
+| stdio | 默认按无法区分个人处理。只有令牌由个人独享时，才在启动参数中添加 `--personal-account` 免问 |
+
+共享客户端和个人客户端发出的同一份凭证无法自动区分。HTTP 网关未授权时仍返回 401。stdio 缺少有效平台凭证时，填写工号也无法读写平台。使用共享模式时为该连接配置仅具备所需权限的平台账号，避免通过聊天传递凭证。
+
+`prepare_script_upload(action="open")` 和 `prepare_script(action="create" 或 "copy_case")` 需要工号时，工具返回 `EMPLOYEE_NO_REQUIRED`。此时尚未创建项目、上传会话或草稿，也没有占用请求键。Agent 应将 `error.details.prompt` 展示给用户，等待本人回答。
+
+> 当前连接无法识别实际操作人，请问你的工号是多少？工号仅用于记录本次脚本来源。
+
+收到回答后，用原工具、原参数和原 `request_id` 补传字符串 `employee_no`。保留前导零，最长 64 个字符，以字母或数字开头，可包含点、下划线和连字符。例如用户回答 00127 后，提交以下上传会话请求。
+
+```json
+{"action":"open","request_id":"import-orders-01","employee_no":"00127","paso":"ORDERS"}
+```
+
+同一上传会话中的附件、后台转换、草稿修订和发布沿用本次回答。新会话、新建草稿和复制脚本须重新询问。已成功的请求不能用同一请求键改报工号。
 
 ## 接入本地 Agent
 
@@ -25,7 +47,33 @@ ScriptRunner MCP 把平台上的接口、脚本、任务和报告接到支持 MC
 
 ## 接入远程 Agent
 
-网关与 FastAPI 平台后端分别运行。网关、平台 API 和执行任务的 worker 应使用同一套 MCP 持久化配置和部署密钥。以下是在 `backend/` 下运行的本机示例。
+### 本机一键启动
+
+在工作区根目录执行 `./start.sh`，前后端、Redis、Celery 和 MCP 网关会一同启动。网关只监听 `127.0.0.1:8520`。默认使用个人 OAuth 授权，多人共用同一个平台授权账号时改用 `./start.sh --mcp-shared`。使用 `./stop.sh` 或在启动终端按 Ctrl+C 一起停止。启动前可用 `./start.sh --check` 检查依赖和端口。网关日志在启动输出所示目录的 `mcp.log`。
+
+统一入口为 `http://127.0.0.1:8520/mcp`，服务名为 `ScriptRunner`。一个连接提供 11 个工具，可查询项目，上传 JMX、Python 和附属 CSV，查看转换清单，编辑、验证和保存脚本，执行脚本，管理任务和查询报告。每次调用都按授权范围和平台账号权限校验。
+
+导入返回的 `draft_id` 和 `revision` 可直接用于同一连接的草稿编辑和发布。请先选择已有应用，未指定时按 `PROJECT_REQUIRED` 询问用户。
+
+### Dify 和 Coze
+
+1. 云端平台和其他机器无法通过自身的 `127.0.0.1` 访问开发机。为网关准备客户端和授权浏览器均可访问的 HTTPS 根域名，通过同机反向代理转发至 `127.0.0.1:8520`，保留原始 Host 和路径。域名需同时转发 MCP、OAuth 发现、注册、授权、令牌及上传页面等路由。仅代理网关端口即可。
+2. 在 `backend/.env` 设置 `MCP_PUBLIC_URL` 为该根地址，不带路径。将客户端实际展示的非回环 OAuth 回调地址逐条填入 `MCP_OAUTH_REDIRECT_URIS` 的 JSON 数组，再启动。只设置根地址不会创建域名或自动开通网络。
+3. 在 [Dify 的工具页](https://docs.dify.ai/en/cloud/use-dify/workspace/tools) 的 MCP 分类添加一个 ScriptRunner 服务，保留 OAuth 动态客户端注册。使用 [Coze 的自定义 MCP](https://docs.coze.cn/mcp) 时，按下方格式填写配置，替换示例域名。若采用[基于 MCP 创建插件](https://docs.coze.cn/guides_create_a_plugin_based_on_mcp)的方式，填写同一个 HTTPS 地址。
+
+```json
+{
+  "mcpServers": {
+    "scriptrunner": {"url": "https://mcp.example.com/mcp"}
+  }
+}
+```
+
+网关需要 OAuth 授权码流程、PKCE S256 和对应端点的 `resource` 参数。请核对具体客户端版本能否传递这些参数。只提供静态密钥的连接方式无法直接使用平台登录令牌。可先用脚本管理工具查询当前账号可见的应用，确认授权可用后再测试导入。
+
+### 单独启动网关
+
+网关与 FastAPI 平台后端分别运行。网关、平台 API 和执行任务的 worker 应使用同一套 MCP 持久化配置和部署密钥。若已通过一键脚本启动网关，请跳过以下命令。以下是在 `backend/` 下单独运行网关的本机示例。
 
 ```bash
 MCP_PUBLIC_URL=http://127.0.0.1:8520 \
@@ -34,7 +82,15 @@ MCP_PLATFORM_URL=http://127.0.0.1:8518 \
   --factory --host 127.0.0.1 --port 8520
 ```
 
-在 Agent 的远程 MCP 设置中，编排填写 `http://127.0.0.1:8520/mcp/scripts`，导入填写 `http://127.0.0.1:8520/mcp/imports`。远程部署把根地址换成对客户端可达的 HTTPS 域名，反向代理保留对应 Host。网关按端点提供 OAuth 受保护资源元数据和 PKCE。Agent 打开同意页面后，核对客户端名、回调和权限，再输入自己的平台令牌。平台凭证只用于网关访问平台；Agent 获得限定端点与权限的独立令牌。两个端点分别授权，MCP 访问令牌有效期 30 分钟。客户端使用非回环回调时，把准确的回调 URI 加到 `MCP_OAUTH_REDIRECT_URIS`。[MCP 授权规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)
+在 Agent 的远程 MCP 设置中，填写 `http://127.0.0.1:8520/mcp`。远程部署把根地址换成对客户端可达的 HTTPS 域名，反向代理保留对应 Host。网关按端点提供 OAuth 受保护资源元数据和 PKCE。核对授权页上的客户端、回调地址、目标服务和权限，在 ScriptRunner 网关输入平台账号和密码并点击「登录并同意授权」。密码只用于调用平台登录接口，网关不保存密码，也不向客户端返回平台凭证。客户端使用非回环回调时，把准确的回调 URI 加到 `MCP_OAUTH_REDIRECT_URIS`。[MCP 授权规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)
+
+### 账号授权与自动续期
+
+- 升级时将原有两条 HTTP 连接替换为一个 `/mcp` 连接，重新授权一次，并更新工作流引用的工具。旧地址已移除，旧访问令牌和刷新令牌无法用于新入口。已有草稿和脚本无需迁移。stdio 和附件上传页面仍沿用原有凭证方式。
+- 访问令牌最长有效 30 分钟。支持自动刷新的客户端在需要时换取新令牌，必须同时保存新的单次刷新凭证。授权自首次兑换起最长有效 30 天，续期不延长截止时间，也不能扩大权限或切换端点。
+- 网关加密保存首次登录的账号标识、用户名和令牌版本，每次续期生成短期内部凭证并调用平台核验。正常登录会话自然到期不影响续期。平台注销、修改密码或停用账号后，原委托无法继续调用平台。到期或授权失效后请重新登录授权。
+- 已启用的定时任务继续使用原来的任务授权。撤销旧授权会影响关联调度。如需切换，请用新连接重新启用这些任务并核验后再撤销旧授权。
+- 客户端可向 `/revoke` 提交当前访问令牌或刷新令牌以撤销本次授权。不要把密码、授权链接、令牌或授权码发到聊天中。
 
 | 配置 | 用途 |
 |---|---|
@@ -58,6 +114,27 @@ MySQL 模式下，管理员先在配置的平台数据库应用一次建表 SQL�
 | 执行及排错 | “拿刚保存的脚本在订单联调环境跑一次，只列本次失败的断言。” | 预览实际接口及环境，提交后按本次 run_id 查报告 |
 | 创建任务 | “给这两份回归脚本建一个串行任务，每周一上午九点执行。” | 先预览用例、环境和触发时间，再建平台任务；要求定时执行时再启用 |
 | 导入 | “将这个 JMX 或 Python 附件转成平台脚本，列出日期、随机数如何转换，以及还缺什么。” | 取得文件 ID、转换清单和草稿版本，可继续补配置并发布 |
+
+### 所属应用、PASO 和环境选择
+
+MCP 的所属应用和 PASO 均指向平台中的 `project`。可以用 `get_script_context(kind="projects")` 查看账号有权访问的应用，返回记录包含应用名称 `project_name`、应用标识 `project_mark` 和主键 `project_id`。建稿、复制、上传和任务预览可用 `paso`、`project_name` 或 `project_id` 三选一。PASO 按字符串输入并保留前导零。名称和标识使用完整匹配。未指定、查无记录或多个应用同时命中时，按 `PROJECT_REQUIRED` 的提示询问用户。选择后沿用原请求键。启动文件转换时传上传会话返回的 `project_id`。
+
+通过 Dify 或 Coze 接入时，刷新 ScriptRunner 的工具列表。可在智能体提示词中加入以下约定。
+
+> “所属应用”“应用”“PASO”和“appPaso”指同一项。用户说 PASO 时，用 paso 参数查询已有应用，不把标识猜成 ID。缺少应用或环境时列出用户可见的候选并询问，等用户回答再提交。只有一个环境候选也要确认。无法匹配时保留草稿，禁止创建或恢复应用、环境和配置。
+
+MCP 会按所属应用和目标地址筛选可见、启用的 APP 配置。HTTP 区分协议、主机和端口，TCP 需要独立的有效端口。用户已提供的 `env_ref` 也要在库中核验。未提供环境时，按 `ENV_SELECTION_REQUIRED` 选择。没有对应记录时返回 `ENV_REQUIRED`，保留其他步骤，等待核对应用和地址。同一应用、协议和固定地址的步骤合并提问。原生 JMeter 上传预览仍按地址复用唯一可用配置。
+
+通过 `prepare_script` 单独回复环境问题。每次以返回的草稿修订号为准。可用 `get_script_context(kind="draft")` 获取最新问题。选择时使用候选项里的环境绑定 ID 和配置标识，也可改用 `env_name` 和 `config_name` 这对完整名称。提交时会重新查库。旧版 `confirm_create` 不再接受。
+
+```json
+{"action":"revise","request_id":"env-choice-01","draft_id":"<draft_id>","expected_revision":1,
+ "environment_answer":{"question_id":"<question_id>","env_id":12,"config_mode":"orders"}}
+```
+
+### 报文识别
+
+协议来自 HTTP 或 TCP 步骤，正文单独识别。JMeter 的原始正文、MCP 草稿中的文本优先识别为 JSON 对象或 XML。JSON 写入 `request_body`，XML 和 RAW 写入 `request_text`。JSON 会按平台序列化，空白和转义形式可能变化，涉及报文签名时请核对。原生步骤的 JSON 根节点只接受对象。顶层数组、重复键、不完整的报文及普通文本保留为 RAW。JMeter 表单保持表单类型。TCP 的长度位、连接方式和编码与正文格式分开处理。
 
 ### 创建“下单 → 查询订单”
 
@@ -109,31 +186,56 @@ MySQL 模式下，管理员先在配置的平台数据库应用一次建表 SQL�
 
 ### 上传 Python 或 JMeter
 
-1. 调用 `prepare_script_upload`，传 `action=open`、唯一 `request_id`、`project_id` 及可选 `format`。HTTP 网关返回 `upload_page_url`。浏览器选文件并用建立会话的同一账号上传。
+JMX 按文件中的测试计划和线程组顺序转换。每个含可转换请求的线程组生成一个脚本，多脚本放在同一份 `collection` 草稿中。线程组继承所属计划的变量和配置，组内同名变量只覆盖本组的值。停用的计划和线程组仍生成脚本，`THREAD_GROUP_DISABLED` 标明全组步骤默认跳过。单独停用的 HTTP、TCP 请求及停用控制器中的步骤也会保留，`NODE_DISABLED` 标明它们默认跳过。停用的配置和处理器不生效。导入不会执行源文件中的请求或插件。
+
+自定义采样器 `priv.guiyang.jmeter.protocol.tcp.sampler.TCPSampler` 转为原生 TCP 请求。原生预览通过 `summary.tcp_requests` 单独计数。插件默认采用短连接、十进制 8 位长度头，长度按编码后的正文字节数计算，排除长度位自身。接收超时从毫秒换算为秒。平台保存请求结束符，使用长度头时不额外追加结束符。XML 报文格式异常时保留原文并提示核对。支持从响应正文提取首个匹配的单个 XML 元素内容，未匹配时平台会报告提取失败。JSR223 内嵌代码只标注影响范围。MCP 远程执行仍受现有 HTTP 执行范围限制。
+
+完整导入的脚本默认使用 `Jmeter导入` 标签。平台优先复用同一应用「导入来源」分类中的可见标签，也可复用其他分类中唯一的同名标签。缺少时，MCP 在确认发布的事务中按当前账号权限创建或恢复标签。原生上传预览只查询已有标签，缺少时提示先创建或选择标签。
+
+1. 调用 `prepare_script_upload`，传 `action=open`、唯一的 `request_id` 及可选的 `format`。使用 `project_id`、`project_name` 或 `paso` 选择已有应用。重试时复用原请求键。HTTP 网关返回 `upload_page_url`，浏览器使用建立会话的同一平台账号上传。
 2. 能读取用户所选附件的宿主也可使用 `action=upload`，传 `upload_session_id,request_id,files:[{name,content_base64}]`。随后用 `action=get` 取 `main_file_id` 和具名依赖。单文件最多 1 MiB，会话合计 2 MiB，最多一个主件和七个 CSV。
-3. 调用 `start_script_import`，传 `request_id,project_id,file_id`（此处使用 main_file_id）及 `dependencies`。用 `get_script_import(import_id)` 分页查看 `mapped/config_needed/changed/unsupported`。返回的 `draft_id/revision` 直接用于编排。只有可确定的语言与控制流子集会被转换。未绑定的公共接口、环境、标签或不支持的处理器会带出位置及影响范围。
+3. 调用 `start_script_import`，传 `request_id,project_id,file_id`（使用会话返回的项目编号和 `main_file_id`）及 `dependencies`。默认新建独立草稿。只需启用组及其中启用的组件时，在新建 JMX 草稿时传 `enabled_only=true`。用 `get_script_import(import_id)` 分页查看 `mapped/config_needed/changed/unsupported`。返回的 `draft_id/revision` 直接用于编排。只有可确定的语言与控制流子集会被转换。未绑定的公共接口、环境、标签或不支持的处理器会带出位置及影响范围。
 4. 补上传同一来源的依赖时，在下次 `start_script_import` 传入 `target={"draft_id":"…","expected_revision":2}`。平台对照上次转换结果合并，保留用户对其他字段的修改。若版本已变化，或文件与用户改了同一字段，回执会指向单独保留的转换稿。
+5. 在 `publication_defaults` 核对待补的标签及公共接口。完整导入 JMX 使用「Jmeter导入」，显式仅导入启用项及其他来源沿用「AI生成」。显式指定的标签和接口优先。已绑定环境且路径固定的 HTTP 请求按项目、配置、方法和路径匹配公共接口。确认 `save_script` 后，在同一事务中补齐缺失资源并新建脚本。公共接口只登记目标信息，不复制脚本的私有请求头、正文和变量。发布失败时一并回滚本次新增的标签和接口，已有应用和环境配置保持不变。
+
+#### 查询谁上传了附件
+
+上传回执和 `get_script_import(import_id)` 中的 `uploader` 保留已认证的平台用户 ID、用户名和 UTC 上传时间。共享连接额外记录 `uploader.operator.employee_no`、`source=self_reported` 和 `verified=false`。该工号来自建立上传会话时的回答，浏览器补传文件时不会重新核验个人身份。
+
+通过同一平台账号，在草稿预览、发布回执和 `get_script_context(kind="case", case_id=...)` 的 `uploads` 中可查看各文件来源。手工创建或复制的脚本在这些结果的顶层 `operator` 中显示自报工号。历史记录没有工号时不反推。
 
 主文件与依赖合计超过 64 KiB 时，工具返回 `import_id`，平台通过 Celery 在后台解析。用 `get_script_import` 查看 `queued → parsing → converted/partial` 或 `failed`。部署时让 Worker 消费平台默认队列。遇到派发中断，可重试原来的 `start_script_import` 请求键，继续跟踪同一任务。
 
-例如 `datetime.now().strftime('%Y-%m-%d')` 和 `${__time(yyyy-MM-dd,)}` 都对应平台日期函数。`random.randint(1,9)` 和 `${__Random(1,9,)}` 对应闭区间随机整数；六位字符串码则使用显式数字字符集，保留前导零。转换预览保存表达式，实际运行按源脚本的作用域生成。对需要稳定随机序列、动态参数或变量回写的写法，以本次转换清单的判定为准。可用 `get_script_context(kind="capabilities",family="functions")` 查看本版开放的函数。
+转换预览保存表达式。会话变量在脚本初始化时生成一次，请求字段在读取时生成。动态参数、嵌套函数和非空的变量回写参数需要核对转换清单。可用 `get_script_context(kind="capabilities",family="functions")` 查看本版开放的函数。
 
 | 源脚本情况 | 在平台中的处理 |
 |---|---|
 | Python 生成一个值后被两次请求复用 | 生成值声明记录求值时机，两步引用同一变量。日期、毫秒时间戳、UUID、随机整数、指定字符集的字符串等按参数语义转换 |
 | JMeter 的 HTTP 状态判断 | 采样器的默认成功范围为 200–399，可表达的显式状态断言落为原生 `response_status`。Python 中的状态断言按源代码转换 |
+| JMeter 直接引用上游提取值 | 可确定来源的请求头和查询参数按文本传递，保留原提取规则 |
+| JMeter 简单 JSON 路径存在断言 | 缺少路径时失败，路径存在且值为 null 或空字符串时通过。复杂断言以转换清单为准 |
+| JMeter 传输设置 | Host、Connection 和报文长度由平台客户端处理。检查重定向与字符编码相关的转换提示 |
 | JMeter 读取具名 CSV 附件 | 支持单线程、单 HTTP 采样器、最多 64 次且不越过 EOF 的有限迭代。单个变化列用原生列表循环，多变化列按行展开。保留前导零、空字符串和列间配对，可追溯到 CSV 行号 |
 | 动态 Python 调用、未支持的 JMeter 处理器或 CSV 共享语义 | 转换清单标明来源位置和受影响步骤。用户可以补数据或明确缩小转换范围 |
 
-常见源函数的对应关系如下。Agent 可以把同一组平台函数直接用于自然语言建稿。
+下表按 JMeter 的导入结果列出平台调用。Python 导入可保留等价的日期格式串和显式字符集。
 
 | 目标值 | Python 示例 | JMeter 示例 | 平台函数 |
 |---|---|---|---|
-| 当天日期字符串 | `date.today().isoformat()` | `${__time(yyyy-MM-dd,)}` | `generate_datetime` |
-| 毫秒时间戳 | `time.time_ns() // 1000000` | `${__time()}` | `generate_epoch_milliseconds` |
-| 闭区间随机整数 | `random.randint(1,9)` | `${__Random(1,9,)}` | `generate_random_int` |
-| 可含前导零的字符串 | `''.join(random.choices('0123456789', k=6))` | `${__RandomString(6,0123456789,)}` | `generate_random_string` |
-| UUID 字符串 | `str(uuid.uuid4())` | `${__UUID()}` | `generate_uuid` |
+| 年月日 | `datetime.now().strftime('%Y%m%d')` | `${__time(yyyyMMdd,)}` | `generate_datetime(fmt=21)` |
+| 带分隔符的日期 | `date.today().isoformat()` | `${__time(yyyy-MM-dd,)}` | `generate_datetime(fmt=22)` |
+| 时分秒 | `datetime.now().strftime('%H%M%S')` | `${__time(HHmmss,)}` | `generate_datetime(fmt=31)` |
+| 年月日时分秒 | `datetime.now().strftime('%Y%m%d%H%M%S')` | `${__time(yyyyMMddHHmmss,)}` | `generate_datetime(fmt=41)` |
+| 含三位毫秒的日期时间 | — | `${__time(yyyyMMddHHmmssSSS,)}` | `generate_datetime_milliseconds(fmt='%Y%m%d%H%M%S%f')` |
+| 毫秒时间戳 | `time.time_ns() // 1000000` | `${__time()}` | `generate_epoch_milliseconds()` |
+| 闭区间随机整数 | `random.randint(1,9)` | `${__Random(1,9,)}` | `generate_random_int(min_=1, max_=9)` |
+| 可含前导零的数字串 | `''.join(random.choices('0123456789', k=6))` | `${__RandomString(6,0123456789,)}` | `generate_random_string(length=6)` |
+| 自定义字符集 | `''.join(random.choices('aab', k=5))` | `${__RandomString(5,aab,)}` | `generate_random_string(length=5, alphabet='aab')` |
+| UUID 字符串 | `str(uuid.uuid4())` | `${__UUID()}` | `generate_uuid()` |
+
+JMX 的日期优先使用 `GenerateUtils.formats` 中的编号。没有对应编号的受支持格式保留格式串，三位毫秒单独处理。随机字符集恰好包含各一次 0 至 9 时省略 `alphabet`，保留其他字符集的顺序和权重。
+
+例如 `${__time(yyyyMMdd,)}362000${__RandomString(14,1234567890,)}` 导入为 `${generate_datetime(fmt=21)}362000${generate_random_string(length=14)}`。固定数字直接拼接，结果为 28 位文本。原生预览与 MCP 共用这一转换。遇到会被平台识别为算式的分隔符或需保留排版的 JSON 文本参数时，转换器才添加空文本标记。已保存的旧表达式仍可解析。
 
 ### 执行和任务
 
@@ -154,6 +256,8 @@ MySQL 模式下，管理员先在配置的平台数据库应用一次建表 SQL�
 单份脚本的具名场景会写入平台原生测试数据。可在 `options.selected_dataset_names` 选择本次要跑的场景，在页面中也能看到对应的请求字段和断言期望。预览会标记无法由原生矩阵精确定位的字段。例如，同名字段同时出现在 Query 和 JSON 正文时，要先消除会连带改动另一字段的覆盖。
 
 创建任务使用 `create_execution_task` 的 preview 和 submit。独立脚本目标包含 `case_ids,execute_mode,cases_execute_config`。创建后返回原生 `task_id`，默认停用。用 `set_task_schedule` 传 `request_id,task_id,action,expected_config_hash` 启停，摘要来自任务详情或创建回执。启动时重新核对可见资产和目标配置，worker 在实际执行前核对委托状态。停止调度控制未来触发。
+
+如需在 DevOps 发布时额外执行受托任务，创建预览时同时提供 `spec.devops_publish_run=true` 和 `spec.schedule`，创建后再通过 `set_task_schedule` 启动。发布触发默认关闭。为已有任务开启该选项后，重新查询任务详情并用新的 `config_hash` 确认启动。发布与定时执行共用这份委托，停用调度或撤销授权后，发布也不能再启动该受托任务。发布执行还会检查授权人的任务执行权限，沿用发布回执的 `batch_code`，不会占用下一次定时触发。用 `inspect_script_report` 的 `task_code` 和 `batch_code` 可查询对应报告。
 
 对跨脚本串联，手工运行使用 `target={"chain_id":"…"}`，可在 `options.scene_keys` 选择具名场景，或用 `initial_inputs` 提供本轮已声明的输入。同一订单链可用不同场景的 JSON 字段、Header、Query 和断言期望验证 201 与 409 两种响应。链任务使用 `spec.target={"chain_id":"…","scene_keys":["paid"]}`；定时输入取自已发布的场景。每周一上午九点可写为：
 

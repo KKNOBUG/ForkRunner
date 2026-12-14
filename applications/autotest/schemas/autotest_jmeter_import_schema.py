@@ -26,6 +26,7 @@ class JmeterImportIssue(BaseModel):
 class JmeterPreviewSummary(BaseModel):
     thread_groups: int
     http_requests: int
+    tcp_requests: int = 0
     generated_steps: int
     skipped_steps: int
     disabled_nodes: int

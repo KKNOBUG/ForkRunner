@@ -13,6 +13,7 @@ from .catalog import ADAPTERS, IMPORT_NAMES
 from .context import PlatformContext, recheck_access
 from .draft_rules import redact
 from .errors import ToolError
+from .project_selection import ProjectSelection, select_project
 
 
 async def _invoke(name: str, args: dict, ctx: PlatformContext) -> dict:
@@ -49,6 +50,13 @@ async def dispatch(name: str, arguments: dict[str, Any], ctx: PlatformContext) -
         ]
         raise ToolError("INVALID_ARGUMENT", "调用失败, 请核对参数类型及必填项", locations) from exc
     args = parsed.model_dump(mode="json", by_alias=True, exclude_unset=True)
+    # 在登记回执前追问，用户补齐应用后可沿用原请求键，别名统一归一到已有ID。
+    if isinstance(parsed, ProjectSelection) and (
+        name != "get_script_context" or parsed.project_name or parsed.paso
+    ):
+        args["project_id"] = await select_project(parsed, ctx)
+        args.pop("project_name", None)
+        args.pop("paso", None)
     key = args.get("request_id")
     if not key:
         return redact(await _invoke(name, args, ctx))

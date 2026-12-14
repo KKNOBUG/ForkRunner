@@ -4,7 +4,8 @@ import re
 from dataclasses import dataclass, field
 from string import digits
 
-from common.generate_utils import MAX_RANDOM_STRING_LENGTH
+from applications.autotest.services.autotest_runtime.placeholders.arithmetic import PlaceholderArithmetic
+from common.generate_utils import GENERATE, MAX_RANDOM_STRING_LENGTH
 
 # 只识别不会因JMeter版本或区域设置改变含义的日期字段。
 _DATE_FIELDS = {
@@ -12,6 +13,7 @@ _DATE_FIELDS = {
     "mm": "%M", "ss": "%S", "SSS": "%f",
 }
 _DATE_ALIASES = {"YMD": "yyyyMMdd", "HMS": "HHmmss", "YMDHMS": "yyyyMMdd-HHmmss"}
+_FORMAT_CODES = {pattern: code for code, pattern in GENERATE.formats.items()}
 _DATE_PART = re.compile(r"'([A-Za-z0-9 :/._-]+)'|([A-Za-z])\2*|[0-9 :/._年月日时分秒-]+")
 _LONG = re.compile(r"[+-]?[0-9]{1,19}")
 _VARIABLE = re.compile(r"[\w.:-]+")
@@ -40,7 +42,6 @@ class JmeterTemplate:
     variables: set[str] = field(default_factory=set)
     writes: set[str] | None = field(default_factory=set)
     has_functions: bool = False
-    arithmetic_risk: bool = False
     output_chars: str = ""
 
     def as_text(self) -> str:
@@ -48,19 +49,12 @@ class JmeterTemplate:
 
         :return: 可用于请求参数或会话变量的原生模板
         """
-        if self.unsupported:
+        if self.unsupported or not (self.has_functions or self.variables):
             return self.converted
-        # 平台会将看似JSON的参数先反序列化。空文本占位符使参数始终按原文插值，保留空格和引号。
-        if self.converted.startswith(("{", "[")) and (self.has_functions or self.variables):
+        # 仅在平台会重排JSON或计算算式时加空文本标记，保留JMeter原始拼接语义。
+        if self.converted.startswith(("{", "[")) or PlaceholderArithmetic.is_arithmetic_skeleton(self.literal):
             return "${generate_literal_text()}" + self.converted
-        if not self.arithmetic_risk:
-            return self.converted
-        # 长流水号按算式求值会损失精度；固定片段也作为文本占位符时，执行器会逐段拼接。
-        parts = re.split(r"(\$\{[^{}]+\})", self.converted)
-        return "".join(
-            "${generate_literal_text(value=" + repr(part) + ")}" if index % 2 == 0 and part else part
-            for index, part in enumerate(parts)
-        )
+        return self.converted
 
 
 def _time_call(pattern: str) -> tuple[str, str] | None:
@@ -96,8 +90,10 @@ def _time_call(pattern: str) -> tuple[str, str] | None:
             output_chars.append(literal)
         pos = match.end()
     fmt = "".join(fields)
-    generator = "generate_datetime_milliseconds" if "%f" in fmt else "generate_datetime"
-    return f"{generator}(fmt={fmt!r})", "".join(output_chars)
+    # 普通日期使用平台格式编号。JMeter的SSS固定为三位，不能套用六位微秒格式。
+    if "%f" in fmt:
+        return f"generate_datetime_milliseconds(fmt={fmt!r})", "".join(output_chars)
+    return f"generate_datetime(fmt={_FORMAT_CODES.get(fmt, fmt)!r})", "".join(output_chars)
 
 
 def _native_call(name: str, args: list[str]) -> tuple[str, str] | None:
@@ -119,12 +115,15 @@ def _native_call(name: str, args: list[str]) -> tuple[str, str] | None:
             if -(2**63) <= low <= high < 2**63 - 1:
                 return f"generate_random_int(min_={low}, max_={high})", digits + ("-" if low < 0 else "")
     if name == "__RandomString" and len(args) in (2, 3):
-        length, alphabet = args[0], args[1].strip(" \t\r\n")
+        length, alphabet = args[0].strip(), args[1].strip(" \t\r\n")
         if (length.isascii() and length.isdecimal() and len(length) <= len(str(MAX_RANDOM_STRING_LENGTH))
                 and int(length) <= MAX_RANDOM_STRING_LENGTH and alphabet):
             # 引号和反斜线影响嵌入JSON的调用文本；非BMP字符在Java按UTF-16单元计长。
             if all(char.isprintable() and ord(char) <= 0xFFFF and char not in "'\"${}" for char in alphabet):
-                return f"generate_random_string(length={int(length)}, alphabet={alphabet!r})", alphabet if int(length) else ""
+                # 完整且等权的十进制字符集使用平台默认值，重复字符必须保留原抽取权重。
+                default_digits = len(alphabet) == len(digits) and set(alphabet) == set(digits)
+                charset = "" if default_digits else f", alphabet={alphabet!r}"
+                return f"generate_random_string(length={int(length)}{charset})", alphabet if int(length) else ""
     return None
 
 
@@ -198,7 +197,7 @@ def parse_jmeter_template(text: str) -> JmeterTemplate:
     """静态转换模板并收集原变量与未转换的表达式。
 
     :param text: JMX中的原始字段文本
-    :return: 原生模板、字面文本、未转换表达式、变量依赖、回写范围及算术求值风险
+    :return: 原生模板、字面文本、未转换表达式、变量依赖和回写范围
     """
     result = JmeterTemplate(converted=text, literal=text)
     if "${" not in text:
@@ -207,12 +206,10 @@ def parse_jmeter_template(text: str) -> JmeterTemplate:
     literals = []
     output_chars: set[str] = set()
     pos = 0
-    slots = 0
     while (start := text.find("${", pos)) != -1:
         end = _placeholder_end(text, start + 2)
         literals.append(text[pos:start])
         translated.append(text[pos:start])
-        slots += 1
         if end < 0:
             result.unsupported.append("未闭合的占位表达式")
             translated.append(text[start:])
@@ -231,8 +228,4 @@ def parse_jmeter_template(text: str) -> JmeterTemplate:
     result.converted = "".join(translated)
     result.output_chars = "".join(sorted(output_chars))
     result.unsupported = list(dict.fromkeys(result.unsupported))
-    # 共享参数渲染器会将数值占位符之间的运算符当作算式，JMeter在此处只作拼接。
-    skeleton = result.literal.strip()
-    result.arithmetic_risk = bool((result.has_functions or result.variables) and re.fullmatch(r"[\d+*/().\s-]+", skeleton)
-                                  and (slots > 1 or re.search(r"[+*/-]", skeleton)))
     return result

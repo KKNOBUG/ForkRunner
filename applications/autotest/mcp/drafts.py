@@ -9,6 +9,8 @@ from typing import Any
 from pydantic import ValidationError
 
 from .draft_compile import evaluate
+from .draft_defaults import publication_defaults
+from .draft_environment import answer_environment, resolve_environments
 from .draft_flow import add_observations, apply_rules, proposal_candidates, put_key, verify_samples
 from .draft_rules import digest, issue, redact, step_entries
 from .draft_schema import (
@@ -26,6 +28,7 @@ from .draft_schema import (
     dump,
 )
 from .errors import ToolError
+from .project_selection import select_project
 
 PUBLICATION_PATH = "/yk/autotest/mcp/publication/create"
 
@@ -77,6 +80,18 @@ async def get_draft(ctx: Any, draft_id: str, revision: int | None = None) -> dic
     return item
 
 
+def upload_history(draft: dict) -> list[dict]:
+    """从导入来源读取平台核验的上传身份。
+
+    :param draft: 脚本草稿
+    :return: 来源导入编号与上传人快照
+    """
+    return [
+        {"import_id": source["import_id"], "uploader": source["uploader"]}
+        for source in draft.get("import_sources", {}).values() if source.get("uploader")
+    ]
+
+
 def preview(draft: dict) -> dict:
     """返回不包含正文和原始响应的草稿摘要。
 
@@ -90,14 +105,17 @@ def preview(draft: dict) -> dict:
                 "step_key": s["step_key"],
                 "name": s["name"],
                 "kind": s["kind"],
+                "skipped": s.get("skipped", False),
                 "scope": list(scope),
                 "asset_case_id": s.get("asset_case_id"),
                 "env_ref": s.get("env_ref"),
                 "assertions": len(s.get("assertions", [])),
-                "extracts": len(s.get("extracts", [])),
+                "extracts": len(s["tcp"].get("extract_variables", []) if s.get("tcp") else s.get("extracts", [])),
                 "assertion_rules": s.get("assertions", []),
-                "extract_rules": s.get("extracts", []),
+                "extract_rules": s["tcp"].get("extract_variables", []) if s.get("tcp") else s.get("extracts", []),
                 "request_target": {
+                    k: v for k, v in s["tcp"].items() if k.startswith("tcp_") or k == "request_args_type"
+                } if s.get("tcp") else {
                     k: v for k, v in (s.get("request") or {}).items() if k in ("method", "url", "body_kind")
                 },
             }
@@ -120,6 +138,8 @@ def preview(draft: dict) -> dict:
             "mode",
             "state",
             "questions",
+            "environment_matches",
+            "publication_defaults",
             "issues",
             "bindings",
             "proposals",
@@ -127,6 +147,9 @@ def preview(draft: dict) -> dict:
             "review_id",
         )
     }
+    info["uploads"] = upload_history(draft)
+    if "operator" in draft:
+        info["operator"] = draft["operator"]
     obs = [{k: v for k, v in o.items() if k != "source"} for o in draft.get("observations", [])]
     return redact({**info, "scripts": scripts, "scenarios": draft.get("scenarios", []), "observations": obs})
 
@@ -137,7 +160,13 @@ def refresh(draft: dict) -> None:
     :param draft: 即将写入的快照
     :return: 无
     """
-    issues = evaluate(draft) + draft.get("import_issues", [])
+    draft["publication_defaults"] = publication_defaults(draft)
+    environment_issues = draft.get("environment_issues", [])
+    awaiting = {key for problem in environment_issues for key in problem["affected_keys"]}
+    issues = [
+        problem for problem in evaluate(draft)
+        if problem["code"] not in {"REQUEST_INCOMPLETE", "ASSET_REQUIRED"} or problem["affected_keys"][0] not in awaiting
+    ] + environment_issues + draft.get("import_issues", [])
     for scene, baseline in draft.get("baselines", {}).items():
         if baseline["status"] == "passed":
             continue
@@ -190,7 +219,8 @@ def refresh(draft: dict) -> None:
             "kind": i["code"],
             "prompt": i["message"],
             "choices": i.get("choices", []),
-            "allow_text": False,
+            "allow_text": i.get("allow_text", False),
+            **{k: i[k] for k in ("project_id", "origin", "protocol") if k in i},
             "affected_keys": i.get("affected_keys", []),
         }
         for i in issues
@@ -255,6 +285,7 @@ async def create(
         "revision": 1,
         "schema_version": 1,
         "project_id": data.project_id,
+        **data.attribution(),
         "mode": data.mode,
         "scripts": [dump(s) for s in data.scripts],
         "bindings": [dump(b) for b in data.bindings],
@@ -269,6 +300,7 @@ async def create(
         "changes": ["新增脚本草稿"],
     }
     await projects(ctx, draft)
+    await resolve_environments(ctx, draft)
     await add_observations(ctx, draft, [dump(o) for o in data.observations])
     apply_rules(draft, data.field_rules)
     initial_baselines(draft)
@@ -488,7 +520,10 @@ async def revise(ctx: Any, data: RevisionInput) -> dict:
     old = await get_draft(ctx, data.draft_id)
     if old["revision"] != data.expected_revision:
         raise ToolError("REVISION_CONFLICT", "草稿版本已变化", {"revision": old["revision"]})
-    if not any((data.edits, data.observations, data.input_hints, data.field_rules, data.decisions)):
+    has_edits = any((data.edits, data.observations, data.input_hints, data.field_rules, data.decisions))
+    if data.environment_answer and has_edits:
+        raise ToolError("INVALID_ARGUMENT", "修订失败, 请将环境回复与其他编辑分开提交")
+    if not has_edits and not data.environment_answer:
         raise ToolError("INVALID_ARGUMENT", "请提供要修订的内容")
     draft = deepcopy(old)
     for edit in data.edits:
@@ -531,12 +566,17 @@ async def revise(ctx: Any, data: RevisionInput) -> dict:
     draft["revision"] += 1
     draft["changes"] = [e.key for e in data.edits] + [d.proposal_id for d in data.decisions]
     draft.pop("publication", None)
-    initial_baselines(draft)
-    refresh(draft)
     gate = await acquire(ctx, old, "revise:" + data.request_id)
     try:
         if await ctx.store.get("draft", data.draft_id) != old:
             raise ToolError("REVISION_CONFLICT", "草稿确认状态已变化")
+        if data.environment_answer:
+            await answer_environment(ctx, draft, data.environment_answer)
+            draft["changes"].append("处理环境选择 " + data.environment_answer.question_id)
+        else:
+            await resolve_environments(ctx, draft)
+        initial_baselines(draft)
+        refresh(draft)
         await ctx.store.put("draft_revision", f"{data.draft_id}:{old['revision']}", old)
         if not await ctx.store.cas("draft", data.draft_id, old["revision"], draft):
             raise ToolError("REVISION_CONFLICT", "修订版本冲突")
@@ -560,10 +600,13 @@ async def handle(tool: str, args: dict, ctx: Any) -> dict:
                 from .catalog import CopyCase
                 from .draft_copy import copy_case
 
-                return await copy_case(ctx, dump(CopyCase.model_validate(args)))
+                copy = CopyCase.model_validate(args)
+                return await copy_case(ctx, {**dump(copy), "project_id": await select_project(copy, ctx)})
             if args.get("action") == "revise":
                 return await revise(ctx, RevisionInput.model_validate(args))
-            return await create(ctx, NewDraft.model_validate(args))
+            new = NewDraft.model_validate(args)
+            new.project_id = await select_project(new, ctx)
+            return await create(ctx, new)
         if tool == "verify_script_samples":
             data = Verify.model_validate(args)
             draft = await get_draft(ctx, data.draft_id, data.revision)

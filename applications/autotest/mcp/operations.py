@@ -6,13 +6,14 @@ import time
 from datetime import datetime, timezone
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt, ValidationError
+from pydantic import ConfigDict, Field, ValidationError
 
 from .errors import ToolError
 from .operation_catalog import BASE, context_query, project_id
 from .operation_policy import MAX_CASES, MAX_REQUESTS, digest, reject
 from .operation_runtime import CaseOptions
 from .operation_task import task_config_hash
+from .project_selection import ProjectSelection, select_project
 
 RUNTIME = BASE + "mcp_runtime/"
 REPORT_FIELDS = (
@@ -33,14 +34,14 @@ DETAIL_FIELDS = ("detail_id", "report_code", "step_code", "step_name", "step_typ
 PLAN_TTL_SECONDS = 600
 
 
-class TaskSpec(BaseModel):
+class TaskSpec(ProjectSelection):
     """原生任务的创建参数。"""
 
     model_config = ConfigDict(extra="forbid", strict=True)
     name: str = Field(min_length=1, max_length=255)
-    project_id: PositiveInt
     target: dict
     schedule: dict | None = None
+    devops_publish_run: bool = False
     timezone: str = "Asia/Shanghai"
     description: str | None = Field(default=None, max_length=2048)
 
@@ -168,11 +169,14 @@ async def task_preview(ctx: Any, raw: dict) -> tuple[dict, dict]:
     :return: 预览和可提交的原生入参
     """
     spec = TaskSpec.model_validate(raw)
+    spec.project_id = await select_project(spec, ctx)
     await ctx.require_route("POST", BASE + "task/create")
     await ctx.check_project(spec.project_id)
     target = spec.target
     if spec.timezone != "Asia/Shanghai":
         reject("新增失败, 当前平台调度仅支持 Asia/Shanghai 时区")
+    if spec.devops_publish_run and spec.schedule is None:
+        reject("新增失败, 受托任务开启DevOps发布触发需要配置调度并在创建后授权启动")
     times = []
     if spec.schedule is not None:
         if set(spec.schedule) != {"task_periodic_expr", "task_schedule_expr"}:
@@ -186,6 +190,7 @@ async def task_preview(ctx: Any, raw: dict) -> tuple[dict, dict]:
         "task_desc": spec.description,
         "task_enabled": False,
         "task_type": "多个用例执行",
+        **({"devops_publish_run": True} if spec.devops_publish_run else {}),
         **(spec.schedule or {}),
     }
     if "chain_id" in target:
@@ -308,6 +313,9 @@ async def prepare_plan(tool: str, args: dict, ctx: Any) -> dict:
         preview = await run_preview(ctx, args["target"], args.get("options") or {})
     else:
         preview, _ = await task_preview(ctx, args["spec"])
+        # 任务提交和回执恢复都使用预览时已经核对的应用ID。
+        spec = {key: value for key, value in args["spec"].items() if key not in {"paso", "project_name"}}
+        args = {**args, "spec": {**spec, "project_id": preview["project_id"]}}
     # 原生预览在服务端联合查询；在操作记录中明确保留可重复验证的父资源。
     ids = set(preview.get("case_ids", []) or preview.get("normalized_spec", {}).get("task_case_ids", []))
     if preview.get("case_id"):
@@ -372,6 +380,7 @@ async def task_receipt(ctx: Any, plan_id: str, plan: dict, native: dict | None =
         "name": native["task_name"],
         "project_id": spec["project_id"],
         "enabled": False,
+        "devops_publish_run": spec.get("devops_publish_run", False),
         "config_hash": native["config_hash"],
         "target": spec["target"],
         "timezone": spec.get("timezone", "Asia/Shanghai"),

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import asynccontextmanager
+from functools import partial
 from urllib.parse import urlsplit
 
 from mcp.server.auth.routes import create_auth_routes, create_protected_resource_routes
@@ -20,7 +21,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .context import platform_context, service_origin
 from .errors import ToolError
-from .oauth import OAuthProvider, SCOPES, SECURE_PAGE, digest
+from .oauth import MCP_PATH, OAuthProvider, SCOPES, SECURE_PAGE, digest
 from .server import Grant, grant, make_server
 from .store import user_store
 
@@ -81,18 +82,16 @@ class RequestBoundary:
 
 
 class ProtectedMCP:
-    """将请求凭证限制到一个MCP门面。"""
+    """校验统一MCP资源的访问凭证。"""
 
-    def __init__(self, provider: OAuthProvider, family: str, manager: StreamableHTTPSessionManager) -> None:
+    def __init__(self, provider: OAuthProvider, manager: StreamableHTTPSessionManager) -> None:
         """绑定受众与传输管理器。
 
         :param provider: 授权提供方
-        :param family: 门面名称
         :param manager: SDK传输管理器
         :return: 无
         """
         self.provider = provider
-        self.family = family
         self.manager = manager
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -109,15 +108,15 @@ class ProtectedMCP:
             if len(auth) == 2 and auth[0].lower() == "bearer"
             else None
         )
-        path = "/mcp/" + self.family
-        if not row or row["resource"] != self.provider.origin + path:
-            metadata = self.provider.origin + "/.well-known/oauth-protected-resource" + path
+        if not row or row["resource"] != self.provider.resource:
+            metadata = self.provider.origin + "/.well-known/oauth-protected-resource" + MCP_PATH
             await Response(
                 status_code=401, headers={"WWW-Authenticate": f'Bearer resource_metadata="{metadata}"'}
             )(scope, receive, send)
             return
         token = self.provider.cipher.decrypt(row["credential"].encode()).decode()
-        bound = grant.set(Grant(token, row["owner"], frozenset(row["scopes"]), digest(auth[1])))
+        grant_key = row.get("task_key") or digest(auth[1])
+        bound = grant.set(Grant(token, row["owner"], frozenset(row["scopes"]), grant_key))
         try:
             await self.manager.handle_request(scope, receive, send)
         finally:
@@ -162,9 +161,10 @@ async def upload_page(request: Request) -> Response:
         )
 
 
-def create_app() -> ASGIApp:
+def create_app(*, shared_account: bool = False) -> ASGIApp:
     """构建独立运行的MCP网关。
 
+    :param shared_account: 第三方客户端是否通过共享账号调用网关
     :return: 可供Uvicorn加载的应用
     """
     from configure import PROJECT_CONFIG
@@ -189,38 +189,35 @@ def create_app() -> ASGIApp:
             Route("/yk/autotest/mcp/upload/{session_id}", upload_page, methods=["GET", "POST"]),
         ]
     )
-    managers = []
-    for family in ("scripts", "imports"):
-        path = "/mcp/" + family
-        routes.extend(
-            create_protected_resource_routes(
-                AnyHttpUrl(origin + path), [AnyHttpUrl(origin)], scopes_supported=sorted(SCOPES)
-            )
+    routes.extend(
+        create_protected_resource_routes(
+            AnyHttpUrl(provider.resource), [AnyHttpUrl(origin)], scopes_supported=sorted(SCOPES)
         )
-        manager = StreamableHTTPSessionManager(
-            make_server(family),
-            stateless=True,
-            json_response=True,
-            security_settings=TransportSecuritySettings(
-                enable_dns_rebinding_protection=True,
-                allowed_hosts=[urlsplit(origin).netloc],
-                allowed_origins=[origin],
-            ),
-        )
-        managers.append(manager)
-        routes.append(Route(path, ProtectedMCP(provider, family, manager), methods=["GET", "POST", "DELETE"]))
+    )
+    manager = StreamableHTTPSessionManager(
+        make_server("all", shared_account=shared_account),
+        stateless=True,
+        json_response=True,
+        security_settings=TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=[urlsplit(origin).netloc],
+            allowed_origins=[origin],
+        ),
+    )
+    routes.append(Route(MCP_PATH, ProtectedMCP(provider, manager), methods=["GET", "POST", "DELETE"]))
 
     @asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
-        """协调两个传输管理器的启动与关闭。
+        """管理网关数据库和统一MCP传输的生命周期。
 
         :param app: 网关应用
         :return: 服务存活期
         """
-        async with AsyncExitStack() as stack:
-            await stack.enter_async_context(gateway_database())
-            for manager in managers:
-                await stack.enter_async_context(manager.run())
+        async with gateway_database(), manager.run():
             yield
 
     return RequestBoundary(Starlette(routes=routes, lifespan=lifespan), origin)
+
+
+# 共享部署仍由同一个OAuth网关执行授权，工号只补充个人来源。
+create_shared_app = partial(create_app, shared_account=True)

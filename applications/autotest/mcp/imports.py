@@ -18,6 +18,8 @@ from .errors import ToolError
 from .import_merge import merge_target, source_record
 from .import_jobs import ASYNC_BYTES, enqueue, resume
 from .import_result import Conversion
+from .operator_identity import OperatorInput
+from .project_selection import ProjectSelection, select_project
 from .draft_rules import step_entries
 
 
@@ -34,10 +36,9 @@ class Input(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=False)
 
 
-class Open(Input):
+class Open(Input, OperatorInput, ProjectSelection):
     action: Literal["open"]
     request_id: str = Field(min_length=1, max_length=128)
-    project_id: PositiveInt
     format: Literal["auto", "python", "jmeter"] = "auto"
 
 
@@ -75,6 +76,7 @@ class Start(Input):
     format: Literal["auto", "python", "jmeter"] = "auto"
     dependencies: list[Dependency] = Field(default_factory=list, max_length=MAX_FILES - 1)
     target: DraftTarget | None = None
+    enabled_only: bool = False
 
 
 class GetImport(Input):
@@ -95,13 +97,15 @@ def _view(session: dict, key: str, ctx: Any) -> dict:
     main = next((f for f in session["files"] if f["role"] == "main"), None)
     return {
         "upload_session_id": key,
+        **({"operator": session["operator"]} if "operator" in session else {}),
         "project_id": session["project_id"],
         "upload_page_url": ctx.upload_url(key),
         "expires_at": session["expires_at"],
         "status": "ready" if main else ("uploading" if session["files"] else "waiting"),
+        "uploader": main.get("uploader") if main else None,
         "main_file_id": main["file_id"] if main else None,
         "files": [
-            {key: item[key] for key in ("name", "file_id", "role", "bytes", "digest")}
+            {key: item[key] for key in ("name", "file_id", "role", "bytes", "digest", "uploader") if key in item}
             for item in session["files"]
         ],
         "dependencies": [
@@ -162,6 +166,12 @@ async def receive_upload(ctx: Any, session_id: str, files: list[tuple[str, bytes
         raise ToolError("INVALID_ARGUMENT", "上传失败, 文件数量超出限制")
     manifest = {row["name"]: row for row in session["files"]}
     original_count = len(manifest)
+    uploader = {
+        "user_id": ctx.user_id,
+        "username": ctx.username,
+        "uploaded_at": datetime.now(timezone.utc).isoformat(),
+        **({"operator": session["operator"]} if "operator" in session else {}),
+    }
     for name, content in files:
         suffix = _validate_name(name)
         role = "dependency" if suffix == ".csv" else "main"
@@ -175,7 +185,10 @@ async def receive_upload(ctx: Any, session_id: str, files: list[tuple[str, bytes
                 raise ToolError("NAME_CONFLICT", "上传失败, 同名附件内容已发生变化，请建立新会话")
             continue
         file_id = session_id + "." + hashlib.sha256((name + "\x00" + digest).encode()).hexdigest()
-        item = {"name": name, "file_id": file_id, "role": role, "digest": digest, "bytes": len(content)}
+        item = {
+            "name": name, "file_id": file_id, "role": role, "digest": digest,
+            "bytes": len(content), "uploader": uploader,
+        }
         manifest[name] = {**item, "content_base64": base64.b64encode(content).decode("ascii")}
     main_count = sum(row["role"] == "main" for row in manifest.values())
     if (
@@ -240,7 +253,9 @@ async def _start(ctx: Any, req: Start) -> dict:
     """
     await ctx.check_project(req.project_id)
     key = hashlib.sha256(req.request_id.encode()).hexdigest()
-    fingerprint = hashlib.sha256(req.model_dump_json().encode()).hexdigest()
+    # 沿用旧任务的指纹，显式限定启用组时才加入新选项。
+    excluded = set() if req.enabled_only else {"enabled_only"}
+    fingerprint = hashlib.sha256(req.model_dump_json(exclude=excluded).encode()).hexdigest()
     existing = await ctx.store.get("import", key)
     if existing:
         if existing["fingerprint"] != fingerprint:
@@ -258,6 +273,10 @@ async def _start(ctx: Any, req: Start) -> dict:
         raise ToolError("NOT_FOUND", "导入失败, 主文件上传未完成")
     main = {**item, "project_id": req.project_id}
     fmt = _FORMATS[PurePath(main["name"]).suffix.lower()]
+    if req.enabled_only:
+        if fmt != "jmeter" or req.target:
+            raise ToolError("INVALID_ARGUMENT", "导入失败, 仅支持新建JMX草稿时选择启用组")
+        main["enabled_only"] = True
     if req.format not in {fmt, "auto"}:
         raise ToolError("INVALID_ARGUMENT", "导入失败, 所选格式与主文件不符")
     attachments = {}
@@ -306,13 +325,18 @@ async def complete_source(ctx: Any, key: str, fingerprint: str, source: dict) ->
             },
         },
         "source_digest": main["digest"],
+        "uploader": main.get("uploader"),
         "adapter_version": "1",
     }
     if result.scripts:
         from .drafts import create_import_draft
 
         try:
-            basis = source_record(result, main["digest"], key)
+            basis = source_record(result, main["digest"], key, fmt)
+            metadata = {
+                "uploader": main.get("uploader"), "enabled_only": req.enabled_only,
+            }
+            basis.update(metadata)
             draft = None
             if req.target:
                 draft, reason = await merge_target(ctx, req.target, req.project_id, basis)
@@ -321,7 +345,8 @@ async def complete_source(ctx: Any, key: str, fingerprint: str, source: dict) ->
                         {}, "changed", "SEPARATE_IMPORT_DRAFT", reason + "，转换结果已另存为独立草稿", []
                     )
                     data["summary"]["by_category"]["changed"] += 1
-                    basis = source_record(result, main["digest"], key)
+                    basis = source_record(result, main["digest"], key, fmt)
+                    basis.update(metadata)
                 data["target_outcome"] = "merged" if draft else "separate"
             if draft is None:
                 draft = await create_import_draft(
@@ -339,13 +364,36 @@ async def complete_source(ctx: Any, key: str, fingerprint: str, source: dict) ->
             )
             data["summary"]["by_category"]["unsupported"] += 1
         else:
+            questions = [q for q in draft["questions"] if q["kind"].startswith("ENV_")]
+            if fmt == "jmeter":
+                # 合并草稿可能已有其他来源的请求，回执只标记本次导入且仍未绑定的步骤。
+                imported = {step["step_key"] for _, step, _ in step_entries(result.scripts)}
+                unbound = [
+                    step["step_key"] for _, step, _ in step_entries(draft["scripts"])
+                    if step["step_key"] in imported and step["kind"] in {"http", "tcp"} and not step.get("env_ref")
+                ]
+                if unbound:
+                    result.record(
+                        {}, "changed", "JMX_ENV_SKIPPED",
+                        "已保留请求，发布前请从已有环境中选择配置", unbound,
+                    )
+                    data["summary"]["by_category"]["changed"] += 1
+            for question in questions:
+                result.record(
+                    {}, "config_needed", question["kind"], question["prompt"],
+                    question["affected_keys"], question=question,
+                )
+            data["summary"]["by_category"]["config_needed"] += len(questions)
             data.update(
+                questions=questions,
+                environment_matches=draft["environment_matches"],
+                publication_defaults=draft["publication_defaults"],
                 draft_id=draft["draft_id"],
                 revision=draft["revision"],
                 status="partial" if result.issues else "converted",
             )
     elif not result.issues:
-        result.record({}, "unsupported", "EMPTY_IMPORT", "文件中未找到可转换的 HTTP 步骤", [])
+        result.record({}, "unsupported", "EMPTY_IMPORT", "文件中未找到可转换的 HTTP 或 TCP 步骤", [])
         data["summary"]["by_category"]["unsupported"] += 1
     data["issue_count"] = len(result.issues)
     data["issues"] = result.issues[:50]
@@ -367,11 +415,13 @@ async def handle(tool: str, args: dict, ctx: Any) -> dict:
             action = args.get("action")
             if action == "open":
                 req = Open.model_validate(args)
+                req.project_id = await select_project(req, ctx)
                 await ctx.check_project(req.project_id)
                 expires = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()
                 session = {
                     "project_id": req.project_id,
                     "format": req.format,
+                    **req.attribution(),
                     "revision": 1,
                     "expires_at": expires,
                     "files": [],
@@ -399,6 +449,11 @@ async def handle(tool: str, args: dict, ctx: Any) -> dict:
             start = int(query.cursor)
             end = start + query.limit
             page = items[start:end]
+            # 后台导入可能有数百条来源记录，首次查询即展示环境选择，不依赖清单翻页。
+            questions = page
+            if query.category is None:
+                selections = [item for item in items if item.get("question")] if start == 0 else []
+                questions = selections + [item for item in page if not item.get("question")]
             return {
                 **row["result"],
                 "items": page,
@@ -410,8 +465,9 @@ async def handle(tool: str, args: dict, ctx: Any) -> dict:
                         "prompt": item["description"],
                         "affected_keys": item["affected_keys"],
                         "source_ref": item["source_ref"],
+                        **item.get("question", {}),
                     }
-                    for item in page
+                    for item in questions
                     if item["category"] in {"config_needed", "unsupported"}
                 ],
             }

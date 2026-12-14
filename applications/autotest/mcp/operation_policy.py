@@ -182,7 +182,7 @@ def inspect_tree(
                 or step.get("request_project_id") != project_id
                 or not step.get("request_config_mode")
                 or step.get("request_port")
-                or step.get("request_args_type") not in {None, "none", "json", "raw", "x-www-form-urlencoded"}
+                or step.get("request_args_type") not in {None, "none", "json", "xml", "raw", "x-www-form-urlencoded"}
                 or any(step.get(key) for key in ("request_form_file", "request_form_data"))
             ):
                 reject("执行失败, 请求超出本应用登记的 HTTP 配置或正文类型")

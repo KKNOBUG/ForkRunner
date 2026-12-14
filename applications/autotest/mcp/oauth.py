@@ -9,6 +9,8 @@ import re
 import secrets
 import time
 from html import escape
+from pathlib import Path
+from string import Template
 from urllib.parse import urlsplit
 
 from cryptography.fernet import Fernet
@@ -28,19 +30,25 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from .context import platform_context
 from .errors import ToolError
-from .store import StateStore
+from .oauth_login import delegated_token, login_identity
+from .store import Record, StateStore
 
-SCOPES = {
-    "scripts.read",
-    "scripts.write",
-    "scripts.execute",
-    "tasks.read",
-    "tasks.write",
-    "tasks.schedule",
-    "imports.read",
-    "imports.write",
-    "reports.read",
+MCP_PATH = "/mcp"
+ACCESS_SECONDS = 30 * 60
+REFRESH_SECONDS = 30 * 24 * 3600
+CONSENT_PAGE = Template(Path(__file__).with_name("consent.html").read_text(encoding="utf-8"))
+SCOPE_LABELS = {
+    "scripts.read": "查看脚本和应用",
+    "scripts.write": "创建和编辑脚本",
+    "scripts.execute": "执行脚本",
+    "tasks.read": "查看任务",
+    "tasks.write": "管理任务",
+    "tasks.schedule": "调度任务",
+    "imports.read": "查看导入记录",
+    "imports.write": "上传和导入文件",
+    "reports.read": "查看测试报告",
 }
+SCOPES = set(SCOPE_LABELS)
 SECURE_PAGE = {
     "Cache-Control": "no-store",
     "Referrer-Policy": "no-referrer",
@@ -58,6 +66,49 @@ def digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+def consent_page(
+    request: Request, pending: Record, params: AuthorizationParams, error: str = "", status: int = 200
+) -> HTMLResponse:
+    """渲染登录授权表单并为本次提交签发防伪凭证。
+
+    :param request: 授权请求
+    :param pending: 客户端申请
+    :param params: 已验证的授权参数
+    :param error: 登录提示
+    :param status: 响应状态码
+    :return: 不缓存的授权页面
+    """
+    csrf = secrets.token_urlsafe(24)
+    nonce = secrets.token_urlsafe(24)
+    body = CONSENT_PAGE.substitute(
+        nonce=nonce,
+        family="ScriptRunner",
+        client=escape(pending.get("client_name") or pending["client_id"]),
+        callback=escape(str(params.redirect_uri)),
+        resource=escape(params.resource),
+        permissions="".join(
+            f'<li title="{scope}">{SCOPE_LABELS[scope]}</li>' for scope in params.scopes
+        ) or "<li>未申请权限</li>",
+        csrf=csrf,
+        error=escape(error),
+    )
+    headers = SECURE_PAGE.copy()
+    # Chrome会对表单的303跳转再次执行form-action检查，仅允许已校验的回调来源。
+    callback = urlsplit(str(params.redirect_uri))
+    policy = headers["Content-Security-Policy"]
+    if callback.scheme in {"http", "https"} and re.fullmatch(r"[a-zA-Z0-9.:\[\]_-]+", callback.netloc):
+        policy = policy.replace("form-action 'self'", f"form-action 'self' {callback.scheme}://{callback.netloc}")
+    headers["Content-Security-Policy"] = f"{policy}; style-src 'nonce-{nonce}'"
+    # 同源表单需要保留Origin供网关校验，跨站回调仍不发送来源。
+    headers["Referrer-Policy"] = "same-origin"
+    reply = HTMLResponse(body, status, headers=headers)
+    reply.set_cookie(
+        "mcp_consent_" + request.path_params["ticket"], csrf, path=request.url.path,
+        max_age=300, httponly=True, secure=params.resource.startswith("https:"), samesite="strict",
+    )
+    return reply
+
+
 class OAuthProvider:
     """为官方SDK提供PKCE授权码和按资源隔离的授权状态。"""
 
@@ -71,6 +122,7 @@ class OAuthProvider:
         :return: 无
         """
         self.origin = origin
+        self.resource = origin + MCP_PATH
         self.store = store
         self.redirects = frozenset(redirects)
         key = hmac.digest(secret.encode(), b"scriptrunner/mcp/credential-storage/v1", "sha256")
@@ -110,7 +162,7 @@ class OAuthProvider:
         :param params: SDK验证过的请求参数
         :return: 平台用户授权页面
         """
-        if params.resource not in {self.origin + "/mcp/scripts", self.origin + "/mcp/imports"}:
+        if params.resource != self.resource:
             raise AuthorizeError("invalid_request", "请指定目标MCP资源")
         if params.scopes is None:
             params.scopes = (client.scope or "").split()
@@ -131,53 +183,44 @@ class OAuthProvider:
         return f"{self.origin}/consent/{ticket}"
 
     async def consent(self, request: Request) -> Response:
-        """展示委托范围并验证用户主动提交的平台令牌。
+        """展示委托范围并通过平台登录核验授权人。
 
         :param request: 浏览器授权请求
         :return: 确认页面或客户端回调
         """
         ticket = request.path_params["ticket"]
         pending = await self.store.get("oauth_request", ticket)
-        if not pending:
+        if not pending or pending["params"]["resource"] != self.resource:
             return HTMLResponse("授权请求已失效", 400, headers=SECURE_PAGE)
         params = AuthorizationParams.model_validate(pending["params"])
         cookie = "mcp_consent_" + ticket
         if request.method == "GET":
-            csrf = secrets.token_urlsafe(24)
-            body = (
-                f'<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>授权 ScriptRunner</title>'
-                f"<h1>授权 ScriptRunner MCP</h1><p>客户端 {escape(pending.get('client_name') or pending['client_id'])}</p>"
-                f"<p>回调地址 {escape(str(params.redirect_uri))}</p><p>目标 {escape(str(params.resource))}</p>"
-                f'<p>权限 {escape(" ".join(params.scopes or []))}</p><form method="post">'
-                f'<input type="hidden" name="csrf" value="{csrf}">'
-                '<label>平台访问令牌 <input type="password" name="token" required autocomplete="off"></label>'
-                '<button type="submit">同意授权</button></form></html>'
-            )
-            reply = HTMLResponse(body, headers=SECURE_PAGE)
-            reply.set_cookie(
-                cookie,
-                csrf,
-                path=request.url.path,
-                max_age=300,
-                httponly=True,
-                secure=self.origin.startswith("https:"),
-                samesite="strict",
-            )
-            return reply
+            return consent_page(request, pending, params)
         form = await request.form(max_fields=3, max_files=0)
         csrf = request.cookies.get(cookie, "")
         if (
             not csrf
-            or not secrets.compare_digest(csrf, str(form.get("csrf", "")))
+            or not secrets.compare_digest(csrf.encode(), str(form.get("csrf", "")).encode())
             or request.headers.get("origin") != self.origin
         ):
             return HTMLResponse("授权请求来源无效", 403, headers=SECURE_PAGE)
-        token = str(form.get("token", ""))
         try:
-            async with platform_context(token) as ctx:
-                owner = ctx.user_id
-        except ToolError:
-            return HTMLResponse("授权失败，请核对平台令牌和平台连接", 401, headers=SECURE_PAGE)
+            if "token" in form:
+                # 兼容旧客户端提交的短期令牌，不将其升级为长期委托。
+                token = str(form["token"])
+                async with platform_context(token) as ctx:
+                    identity = {"owner": ctx.user_id, "credential": self.cipher.encrypt(token.encode()).decode()}
+            else:
+                owner, subject = await login_identity(
+                    str(form.get("username", "")), str(form.get("password", "")), self.cipher
+                )
+                identity = {"owner": owner, "subject": subject}
+        except ToolError as exc:
+            if "token" in form:
+                return HTMLResponse("授权失败，请核对平台令牌和平台连接", 401, headers=SECURE_PAGE)
+            if exc.code == "DEPENDENCY_UNAVAILABLE":
+                return consent_page(request, pending, params, "暂时无法登录平台，请稍后重试", 503)
+            return consent_page(request, pending, params, "登录失败, 请检查账号、密码和账号状态", 401)
         if not await self.store.take("oauth_request", ticket):
             return HTMLResponse("授权请求已使用", 400, headers=SECURE_PAGE)
         code = secrets.token_urlsafe(32)
@@ -187,8 +230,7 @@ class OAuthProvider:
             {
                 **params.model_dump(mode="json"),
                 "client_id": pending["client_id"],
-                "owner": owner,
-                "credential": self.cipher.encrypt(token.encode()).decode(),
+                **identity,
                 "expires_at": time.time() + 90,
             },
         )
@@ -223,16 +265,51 @@ class OAuthProvider:
         row = await self.store.take("oauth_code", digest(authorization_code.code))
         if not row or row["client_id"] != client.client_id:
             raise TokenError("invalid_grant", "授权码已失效")
+        grant = {key: row[key] for key in ("owner", "resource", "scopes", "client_id")}
+        if "subject" in row:
+            grant.update(subject=row["subject"], expires_at=time.time() + REFRESH_SECONDS)
+        else:
+            grant["credential"] = row["credential"]
+        return await self._issue_tokens(grant)
+
+    async def _issue_tokens(self, grant: Record, previous_key: str | None = None) -> OAuthToken:
+        """在原授权期限和权限范围内签发访问凭证。
+
+        :param grant: 绑定账号与资源的委托
+        :param previous_key: 本次待核销的刷新凭证摘要
+        :return: 访问凭证和账号登录授权的轮换凭证
+        :raises TokenError: 授权资源已变更、授权到期或凭证已使用
+        """
+        # 旧入口的授权码和刷新令牌不能换取统一入口的权限。
+        if grant["resource"] != self.resource:
+            raise TokenError("invalid_grant", "授权资源已变更，请重新授权")
         token = secrets.token_urlsafe(32)
-        if set(row["scopes"]) & {"scripts.execute", "tasks.schedule"}:
+        access_key = digest(token)
+        access = {key: grant[key] for key in ("owner", "resource", "scopes", "client_id")}
+        credential, lifetime = await self._platform_credential(grant)
+        access["credential"] = credential
+        # 先校验平台，再原子核销，避免重复兑换或平台连接中断消耗刷新凭证。
+        if previous_key:
+            if not await self.store.take("oauth_refresh", previous_key):
+                raise TokenError("invalid_grant", "刷新令牌已失效")
+            await self.store.take("oauth_access", grant["access_key"])
+        refresh = secrets.token_urlsafe(32) if "subject" in grant else None
+        if set(grant["scopes"]) & {"scripts.execute", "tasks.schedule"}:
+            # 续期沿用任务委托标识，使已创建的调度可随当前授权一并撤销。
+            access["task_key"] = grant.setdefault("task_key", access_key)
             await self.store.put(
-                "task_grant",
-                digest(token),
-                {field: row[field] for field in ("owner", "resource", "scopes", "client_id")}
-                | {"active": True},
+                "task_grant", access["task_key"],
+                {field: grant[field] for field in ("owner", "resource", "scopes", "client_id")} | {"active": True},
             )
-        await self.store.put("oauth_access", digest(token), {**row, "expires_at": time.time() + 1800})
-        return OAuthToken(access_token=token, expires_in=1800, scope=" ".join(row["scopes"]))
+        elif "task_key" in grant:
+            await self.store.take("task_grant", grant.pop("task_key"))
+        if refresh:
+            access["refresh_key"] = digest(refresh)
+            await self.store.put("oauth_refresh", access["refresh_key"], {**grant, "access_key": access_key})
+        await self.store.put("oauth_access", access_key, {**access, "expires_at": time.time() + lifetime})
+        return OAuthToken(
+            access_token=token, refresh_token=refresh, expires_in=lifetime, scope=" ".join(grant["scopes"])
+        )
 
     async def load_access_token(self, token: str) -> AccessToken | None:
         """读取用于撤销的资源访问令牌。
@@ -253,33 +330,81 @@ class OAuthProvider:
             )
         return None
 
-    async def load_refresh_token(self, client: OAuthClientInformationFull, refresh_token: str) -> None:
-        """查询本服务签发的刷新凭证。
+    async def load_refresh_token(
+        self, client: OAuthClientInformationFull, refresh_token: str
+    ) -> RefreshToken | None:
+        """读取属于当前客户端的有效刷新凭证。
 
         :param client: 客户端
         :param refresh_token: 刷新令牌
-        :return: 空值，短期授权需要重新同意
+        :return: 刷新凭证或空值
         """
-        return None
+        row = await self.store.get("oauth_refresh", digest(refresh_token))
+        if not row or row["client_id"] != client.client_id:
+            return None
+        return RefreshToken(
+            token=refresh_token, client_id=client.client_id, scopes=row["scopes"], expires_at=int(row["expires_at"])
+        )
 
     async def exchange_refresh_token(
         self, client: OAuthClientInformationFull, refresh_token: RefreshToken, scopes: list[str]
     ) -> OAuthToken:
-        """处理缺少有效刷新凭证的请求。
+        """核验平台身份并轮换限定资源的刷新令牌。
 
         :param client: 客户端
         :param refresh_token: 刷新令牌
-        :param scopes: 权限列表
-        :return: 令牌结果
-        :raises TokenError: 刷新凭证无效
+        :param scopes: 本次申请的权限范围
+        :return: 新的访问令牌和刷新令牌
+        :raises TokenError: 委托失效或权限越界
         """
-        raise TokenError("invalid_grant", "短期授权已结束，请重新授权")
+        key = digest(refresh_token.token)
+        row = await self.store.get("oauth_refresh", key)
+        if not row or row["client_id"] != client.client_id:
+            raise TokenError("invalid_grant", "刷新令牌已失效")
+        if not set(scopes) <= set(row["scopes"]):
+            raise TokenError("invalid_scope", "请求超出授权范围")
+        return await self._issue_tokens({**row, "scopes": scopes}, key)
+
+    async def _platform_credential(self, grant: Record) -> tuple[str, int]:
+        """取得短期平台凭证并核验续期委托的账号状态及令牌版本。
+
+        :param grant: 绑定原始账号和授权期限的委托
+        :return: 加密平台凭证及本次访问有效秒数
+        :raises TokenError: 账号已失效或身份不一致
+        单次调用，仅用于主干解耦，无复用意图
+        """
+        if "subject" not in grant:
+            return grant["credential"], ACCESS_SECONDS
+        now = time.time()
+        lifetime = min(ACCESS_SECONDS, int(grant["expires_at"] - now))
+        if lifetime <= 0:
+            raise TokenError("invalid_grant", "授权已到期，请重新授权")
+        credential = delegated_token(grant["subject"], self.cipher, now + lifetime)
+        try:
+            async with platform_context(credential) as ctx:
+                if ctx.user_id != grant["owner"]:
+                    raise TokenError("invalid_grant", "授权账号不一致，请重新授权")
+        except ToolError as exc:
+            if exc.code == "DEPENDENCY_UNAVAILABLE":
+                raise TokenError("invalid_grant", "暂时无法验证平台账号，请稍后重试") from exc
+            raise TokenError("invalid_grant", "平台令牌已失效，请重新授权") from exc
+        return self.cipher.encrypt(credential.encode()).decode(), lifetime
 
     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
-        """立即撤销资源令牌。
+        """撤销当前令牌对及关联的任务委托。
 
         :param token: 待撤销的令牌
         :return: 无
         """
-        await self.store.take("oauth_access", digest(token.token))
-        await self.store.take("task_grant", digest(token.token))
+        access_key = digest(token.token)
+        task_key = access_key
+        if isinstance(token, RefreshToken):
+            row = await self.store.take("oauth_refresh", access_key)
+            if not row:
+                return
+            access_key = row["access_key"]
+            task_key = row.get("task_key", access_key)
+        access = await self.store.take("oauth_access", access_key)
+        if access and "refresh_key" in access:
+            await self.store.take("oauth_refresh", access["refresh_key"])
+        await self.store.take("task_grant", access.get("task_key", task_key) if access else task_key)

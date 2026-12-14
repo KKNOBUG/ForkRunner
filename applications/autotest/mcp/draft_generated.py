@@ -6,6 +6,8 @@ from typing import Any
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from common.generate_utils import GENERATE
+
 from .draft_rules import MISSING, digest, issue, step_entries, target_slot, valid_generator, value_type
 from .errors import ToolError
 
@@ -215,13 +217,7 @@ def fixture_value(value: dict, fixtures: Any, script: str, scene: str, iteration
         return int(now.timestamp() * 1000) // kwargs.get("divisor", 1)
     fmt = kwargs.get("fmt", "%Y%m%d%H%M%S%f")
     if isinstance(fmt, int):
-        fmt = {
-            21: "%Y%m%d",
-            22: "%Y-%m-%d",
-            41: "%Y%m%d%H%M%S",
-            42: "%Y-%m-%d %H:%M:%S",
-            51: "%Y%m%d%H%M%S%f",
-        }[fmt]
+        fmt = GENERATE.formats[fmt]
     if name == "generate_datetime_milliseconds":
         fmt = re.sub(
             r"%%|%f", lambda match: "%%" if match[0] == "%%" else f"{now.microsecond // 1000:03d}", fmt

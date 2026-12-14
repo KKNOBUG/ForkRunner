@@ -17,9 +17,34 @@ from .errors import ToolError
 from .draft_generated import generated_issues, materialize
 from .draft_scenarios import scenario_issues
 from .draft_matrix import compile_matrices, attach_expectation_markers
+from .draft_schema import TCP_NATIVE_FIELDS
 
 LOOPS = {"count": "次数循环", "list": "列表循环", "dict": "字典循环", "condition": "条件循环"}
 ON_ERROR = {"break": "中断循环", "continue": "继续下一次循环", "stop": "停止整个用例执行"}
+
+
+def tcp_issues(step: dict) -> list[dict]:
+    """检查TCP步骤的环境绑定和原生报文是否可供发布。
+
+    :param step: 草稿步骤
+    :return: 阻止发布的问题清单
+
+    单次调用，仅用于主干解耦，无复用意图
+    """
+    key = step["step_key"]
+    request = step.get("tcp") or {}
+    issues = []
+    if not step.get("project_id") or not step.get("env_ref"):
+        issues.append(issue("REQUEST_INCOMPLETE", "请补齐TCP请求的目标应用及运行环境", key))
+    if request.get("request_body") is None and not request.get("request_text"):
+        issues.append(issue("BODY_TYPE", "请补齐TCP请求报文", key))
+    names = [row["name"] for row in request.get("extract_variables", [])]
+    if len(names) != len(set(names)):
+        issues.append(issue("DUPLICATE_RULE", "TCP提取变量名称重复", key))
+    # 观察规则会在草稿校验后追加HTTP字段，不能在编译TCP步骤时静默丢弃。
+    if step.get("extracts") or step.get("assertions"):
+        issues.append(issue("UNSUPPORTED_RULE", "TCP请求仅支持从响应文本提取XML元素内容", key))
+    return issues
 
 
 def check_step(step: dict) -> list[dict]:
@@ -33,6 +58,8 @@ def check_step(step: dict) -> list[dict]:
     if kind in {"http", "public_api_ref"}:
         if not step.get("asset_case_id"):
             errors.append(issue("ASSET_REQUIRED", "请选择已注册的公共HTTP接口", key))
+        if kind == "public_api_ref" and not step.get("env_ref"):
+            errors.append(issue("REQUEST_INCOMPLETE", "请选择引用接口的运行环境", key))
         if kind == "http":
             request = step.get("request") or {}
             body = request.get("body")
@@ -42,7 +69,7 @@ def check_step(step: dict) -> list[dict]:
             if (
                 body_kind == "json"
                 and not isinstance(body, dict)
-                or body_kind == "text"
+                or body_kind in {"text", "xml"}
                 and not isinstance(body, str)
                 or body_kind == "none"
                 and body is not None
@@ -62,6 +89,8 @@ def check_step(step: dict) -> list[dict]:
             values = [r[ident] for r in step.get(field, [])]
             if len(values) != len(set(values)):
                 errors.append(issue("DUPLICATE_RULE", "步骤规则名称重复", key))
+    elif kind == "tcp":
+        errors.extend(tcp_issues(step))
     elif kind == "wait" and step.get("seconds") is None:
         errors.append(issue("WAIT_REQUIRED", "请填写等待秒数", key))
     elif kind == "if":
@@ -166,6 +195,8 @@ def binding_issues(draft: dict, entries: list[tuple]) -> list[dict]:
             or target[3][: len(producer[3])] != producer[3]
         ):
             issues.append(issue("SOURCE_UNREACHABLE", "来源步骤无法保证先于消费步骤产值", key))
+        elif producer[2]["kind"] == "tcp":
+            issues.append(issue("UNSUPPORTED_TYPED_BINDING", "TCP响应请使用文本提取变量传值", key))
         elif producer[1] is not target[1] and draft["mode"] != "chain":
             issues.append(issue("CHAIN_REQUIRED", "跨脚本变量须采用串联模式", key))
         issues.extend(check_rule(src, key))
@@ -179,6 +210,7 @@ def evaluate(draft: dict) -> list[dict]:
     :return: 需解决的发布诊断
     """
     scripts, issues = draft["scripts"], []
+    defaults = draft.get("publication_defaults", {})
     entries = list(step_entries(scripts))
     if len(entries) > 256 or any(len(scope) > 16 for _, _, scope in entries):
         raise ToolError("INVALID_ARGUMENT", "步骤总数或嵌套深度超过允许范围")
@@ -200,14 +232,16 @@ def evaluate(draft: dict) -> list[dict]:
             issues.append(issue("INPUT_TYPE", "场景输入与脚本声明类型不符", scene["scene_key"]))
     for script in scripts:
         issues.extend(generated_issues(script))
-        if not script.get("tag_ids") or not script.get("case_attr") or not script.get("steps"):
+        has_tag = script.get("tag_ids") or script["script_key"] in defaults.get("tags", {})
+        if not has_tag or not script.get("case_attr") or not script.get("steps"):
             issues.append(issue("CASE_INCOMPLETE", "请补齐案例类型、标签和步骤", script["script_key"]))
         if any(not safe_template(text) for text in template_values(script.get("session_variables", []))):
             issues.append(
                 issue("UNSUPPORTED_EXPRESSION", "初始变量包含未支持的运行表达式", script["script_key"])
             )
     for _, step, _ in entries:
-        issues.extend(check_step(step))
+        planned = step["step_key"] in defaults.get("public_apis", {})
+        issues.extend(i for i in check_step(step) if i["code"] != "ASSET_REQUIRED" or not planned)
     issues.extend(binding_issues(draft, entries))
     issues.extend(compile_matrices(draft)[1])
     return issues
@@ -250,6 +284,8 @@ def resolve_asset(step: dict, asset: dict) -> None:
     """
     if asset.get("step_type") != "HTTP请求" or asset.get("case", {}).get("case_type") != "公共接口":
         raise ToolError("VALIDATION_FAILED", "所选资产必须为已注册的公共HTTP接口")
+    if step["kind"] == "public_api_ref" and step["env_ref"]["config_mode"] != asset.get("request_config_mode"):
+        raise ToolError("ASSET_MISMATCH", "引用接口与所选环境配置不一致", {"step_key": step["step_key"]})
     if step["kind"] == "http":
         req, env = step["request"], step["env_ref"]
         if (
@@ -276,6 +312,7 @@ def compile_step(step: dict, assets: dict[int, dict], numbers: dict[str, int]) -
     kind = step["kind"]
     names = {
         "http": "HTTP请求",
+        "tcp": "TCP请求",
         "public_api_ref": "引用接口",
         "wait": "等待控制",
         "if": "条件分支",
@@ -302,6 +339,7 @@ def compile_step(step: dict, assets: dict[int, dict], numbers: dict[str, int]) -
                 request_config_mode=asset["request_config_mode"],
                 request_args_type={
                     "text": "raw",
+                    "xml": "xml",
                     "json": "json",
                     "none": "none",
                     "form_urlencoded": "x-www-form-urlencoded",
@@ -312,10 +350,17 @@ def compile_step(step: dict, assets: dict[int, dict], numbers: dict[str, int]) -
             field = {
                 "json": "request_body",
                 "text": "request_text",
+                "xml": "request_text",
                 "form_urlencoded": "request_form_urlencoded",
             }.get(req.get("body_kind"))
             if field:
                 node[field] = req["body"]
+    elif kind == "tcp":
+        node.update(
+            request_project_id=step["project_id"],
+            request_config_mode=step["env_ref"]["config_mode"],
+            **{field: value for field, value in step["tcp"].items() if field in TCP_NATIVE_FIELDS},
+        )
     elif kind == "wait":
         node["wait"] = step["seconds"]
     elif kind == "loop":

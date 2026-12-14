@@ -31,6 +31,7 @@ from .draft_copy import definition_digest
 from .operation_policy import FROZEN_LOOPS, MAX_REQUESTS, check_slots, digest, inspect_tree, origin, reject
 from .operation_reference import FROZEN_REFERENCES, checked_tree
 from .operation_dependencies import ACTIVE_BINDINGS, RunBindings, dependency_rules
+from .parameter_text import adapt_legacy_parameters
 from .store import user_store
 
 
@@ -198,13 +199,6 @@ async def snapshot(user: User, case_id: int, options: CaseOptions, all_datasets:
                 reject("执行失败, 公共接口引用不再属于已授权应用")
             check_slots(assets[asset_id].session_variables)
             own["request_url"] = target + path
-    frozen_refs = {
-        key: (assets[i], AutoTestStepTreeUpdateItem.model_validate(node))
-        for key, (i, node) in references.items()
-    }
-    frozen = tree.model_copy(
-        update={"root_steps": [AutoTestStepTreeUpdateItem.model_validate(s) for s in roots]}
-    )
 
     # 用例对象在树内重复携带最近运行状态，不参与定义哈希。
     def strip_case(item: Any) -> Any:
@@ -277,6 +271,19 @@ async def snapshot(user: User, case_id: int, options: CaseOptions, all_datasets:
         "counts": {"requests_max": total},
         "scene_names": names,
     }
+    # 先用原定义计算摘要，旧版已发布脚本的授权和串联映射不受运行时文本转换影响。
+    adapt_legacy_parameters(case.session_variables)
+    for step in requests:
+        adapt_legacy_parameters(
+            step.get("request_header"), step.get("request_params"), step.get("request_form_urlencoded")
+        )
+    frozen_refs = {
+        key: (assets[i], AutoTestStepTreeUpdateItem.model_validate(node))
+        for key, (i, node) in references.items()
+    }
+    frozen = tree.model_copy(
+        update={"root_steps": [AutoTestStepTreeUpdateItem.model_validate(s) for s in roots]}
+    )
     publication = (case.reserve_2 or {}).get("mcp_published_case") if isinstance(case.reserve_2, dict) else None
     if not publication and case.case_code.startswith("MCP"):
         publication = await user_store(user.id).get("case_publication", str(case_id))

@@ -2,7 +2,15 @@
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, PositiveInt, StringConstraints, model_validator
+from pydantic import (
+    BaseModel, ConfigDict, Field, JsonValue, PositiveInt, StringConstraints, field_validator, model_validator,
+)
+
+from enums import AutoTestTcpConnectType, AutoTestTcpDatagramLength, AutoTestTcpEndSymbol, AutoTestTcpRadix
+from applications.autotest.services.autotest_request_body import detect_request_body
+
+from .operator_identity import OperatorInput
+from .project_selection import ProjectSelection
 
 Key = Annotated[str, StringConstraints(pattern=r"^[A-Za-z][A-Za-z0-9_]{0,63}$")]
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
@@ -29,8 +37,99 @@ class Http(DTO):
     url: str = Field(min_length=1, max_length=2048)
     headers: dict[str, JsonValue] = Field(default_factory=dict)
     query: dict[str, JsonValue] = Field(default_factory=dict)
-    body_kind: Literal["json", "text", "none", "form_urlencoded"] = "none"
+    body_kind: Literal["json", "xml", "text", "raw", "none", "form_urlencoded"] = "none"
     body: JsonValue = None
+
+    @model_validator(mode="after")
+    def detect_body(self) -> "Http":
+        """按HTTP正文内容补齐或校正文本报文类型。
+
+        :return: 正文类型与内容一致的请求
+        """
+        if self.body_kind == "raw":
+            self.body_kind = "text"
+        if self.body_kind == "form_urlencoded" or self.body is None:
+            return self
+        if isinstance(self.body, dict):
+            self.body_kind = "json"
+        elif isinstance(self.body, str):
+            kind, self.body = detect_request_body(self.body)
+            self.body_kind = "text" if kind == "raw" else kind
+        return self
+
+
+class TcpExtract(DTO):
+    """仅支持从响应文本的同名XML元素中提取首组内容。"""
+
+    name: Key
+    source: Literal["response text"]
+    scope: Literal["SOME"]
+    index: int = Field(strict=True, ge=1, le=1)
+    expr: str = Field(max_length=512)
+
+    @field_validator("expr")
+    @classmethod
+    def validate_capture(cls, value: str) -> str:
+        """校验TCP响应提取使用同名元素和单个非贪婪捕获组。
+
+        :param value: 提取表达式
+        :return: 支持的原生提取表达式
+        :raises ValueError: 表达式超出支持范围
+        """
+        from applications.autotest.services.autotest_jmeter_tcp import XML_CAPTURE
+
+        if not XML_CAPTURE.fullmatch(value):
+            raise ValueError("TCP提取仅支持单个XML元素的内容")
+        return value
+
+
+class Tcp(DTO):
+    """保留TCP报文与帧配置，来源主机和端口仅供匹配环境。"""
+
+    request_url: str | None = Field(None, max_length=2048)
+    request_port: str | None = Field(None, max_length=16)
+    request_text: str | None = None
+    request_body: dict[str, JsonValue] | None = None
+    request_args_type: Literal["json", "xml", "raw"] = "raw"
+    tcp_radix: AutoTestTcpRadix | None = None
+    tcp_radix_length: int | None = Field(None, ge=2, le=10)
+    tcp_datagram_length: AutoTestTcpDatagramLength | None = None
+    tcp_request_end_symbol: AutoTestTcpEndSymbol | None = None
+    tcp_response_end_symbol: str | None = Field(None, max_length=64)
+    tcp_connect_type: AutoTestTcpConnectType | None = None
+    tcp_encoding: str | None = Field(None, max_length=32)
+    tcp_hex_string: bool | None = None
+    tcp_response_timeout: float | None = Field(None, gt=0, allow_inf_nan=False)
+    extract_variables: list[TcpExtract] = Field(default_factory=list, max_length=128)
+
+    @model_validator(mode="before")
+    @classmethod
+    def detect_body(cls, data: Any) -> Any:
+        """将TCP正文放入与原生报文类型对应的字段。
+
+        :param data: TCP草稿输入
+        :return: 仅含当前正文类型所需字段的输入
+        :raises ValueError: 同时提交了两种正文
+        """
+        if not isinstance(data, dict):
+            return data
+        fields = dict(data)
+        if fields.get("request_body") is not None:
+            if fields.get("request_text") not in (None, ""):
+                raise ValueError("TCP请求不能同时提交对象和文本正文")
+            fields.pop("request_text", None)
+            fields["request_args_type"] = "json"
+        elif isinstance(fields.get("request_text"), str):
+            kind, body = detect_request_body(fields["request_text"])
+            fields["request_args_type"] = kind
+            if kind == "json":
+                fields.pop("request_text")
+                fields["request_body"] = body
+        return fields
+
+
+# 导入主机和端口不得写入正式脚本，执行时从同应用的环境配置解析。
+TCP_NATIVE_FIELDS = Tcp.model_fields.keys() - {"request_url", "request_port"}
 
 
 class Extract(DTO):
@@ -85,12 +184,13 @@ class Loop(DTO):
 class Step(DTO):
     step_key: Key
     name: Name
-    kind: Literal["http", "public_api_ref", "wait", "loop", "if"]
+    kind: Literal["http", "tcp", "public_api_ref", "wait", "loop", "if"]
     skipped: bool = False
     project_id: PositiveInt | None = None
     asset_case_id: PositiveInt | None = None
     env_ref: Env | None = None
     request: Http | None = None
+    tcp: Tcp | None = None
     extracts: list[Extract] = Field(default_factory=list, max_length=128)
     assertions: list[Assertion] = Field(default_factory=list, max_length=128)
     seconds: float | None = Field(default=None, ge=0, le=300)
@@ -108,6 +208,7 @@ class Step(DTO):
         common = {"step_key", "name", "kind", "skipped"}
         allowed = {
             "http": {"project_id", "asset_case_id", "env_ref", "request", "extracts", "assertions"},
+            "tcp": {"project_id", "env_ref", "tcp"},
             "public_api_ref": {"project_id", "asset_case_id", "env_ref", "extracts", "assertions"},
             "loop": {"loop", "children"},
             "if": {"branches"},
@@ -243,10 +344,9 @@ class FieldRule(DTO):
     assertions: list[dict[str, JsonValue]] = Field(default_factory=list)
 
 
-class NewDraft(DTO):
+class NewDraft(DTO, OperatorInput, ProjectSelection):
     request_id: Name
     action: Literal["create"] = "create"
-    project_id: PositiveInt
     mode: Mode = "single"
     scripts: list[Script] = Field(min_length=1, max_length=32)
     inputs: list[Input] = Field(default_factory=list)
@@ -278,6 +378,23 @@ class Edit(DTO):
     parent: dict[str, Key] | None = None
 
 
+class EnvironmentNames(DTO):
+    """根据环境追问补充名称和相对路径缺少的服务地址。"""
+
+    question_id: Name
+    env_name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
+    config_name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
+    origin: str | None = Field(default=None, max_length=140)
+
+
+class EnvironmentChoice(DTO):
+    """按用户选择的环境绑定和已有配置标识回复。"""
+
+    question_id: Name
+    env_id: PositiveInt
+    config_mode: Name
+
+
 class RevisionInput(DTO):
     request_id: Name
     action: Literal["revise"]
@@ -288,6 +405,7 @@ class RevisionInput(DTO):
     input_hints: list[Hint] = Field(default_factory=list)
     field_rules: list[FieldRule] = Field(default_factory=list)
     decisions: list[Decision] = Field(default_factory=list)
+    environment_answer: EnvironmentNames | EnvironmentChoice | None = None
 
 
 class Fixture(DTO):

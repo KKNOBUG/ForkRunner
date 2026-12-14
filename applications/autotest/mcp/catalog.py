@@ -9,6 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, PositiveInt, TypeA
 
 from .draft_schema import NewDraft, RevisionInput, Save, Verify
 from .imports import GetImport, GetUpload, Open, Start, Upload
+from .operator_identity import OperatorInput
+from .project_selection import ProjectSelection
 
 Key = Annotated[str, Field(min_length=1, max_length=255)]
 Obj = dict[str, JsonValue]
@@ -18,7 +20,7 @@ class Arguments(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
-class ContextQuery(Arguments):
+class ContextQuery(Arguments, ProjectSelection):
     kind: Literal[
         "projects",
         "environments",
@@ -38,7 +40,6 @@ class ContextQuery(Arguments):
         "run",
     ]
     query: str | None = None
-    project_id: PositiveInt | None = None
     case_id: PositiveInt | None = None
     case_code: Key | None = None
     case_type: str | None = None
@@ -57,10 +58,9 @@ class ContextQuery(Arguments):
     limit: int = Field(default=20, ge=1, le=100)
 
 
-class CopyCase(Arguments):
+class CopyCase(Arguments, OperatorInput, ProjectSelection):
     action: Literal["copy_case"]
     request_id: Key
-    project_id: PositiveInt
     case_id: PositiveInt
     expected_case_version: int | str
     name: Key
@@ -108,19 +108,21 @@ TOOLS = {
     "get_script_context": (
         ContextQuery,
         "scripts.read",
-        "按项目查询脚本、原生步骤树、环境、任务、草稿、运行回执或系统函数目录。",
+        "按所属应用（PASO）查询脚本、原生步骤树、环境、任务、草稿、运行回执或系统函数目录。",
     ),
     "prepare_script": (
         NewDraft | RevisionInput | CopyCase,
         "scripts.write",
-        "创建或修订接口脚本草稿。按执行顺序提供步骤，可附已发送响应，查看提取、断言和下游传值建议。",
+        "创建或复制时若返回EMPLOYEE_NO_REQUIRED，先询问用户工号并用原请求键补传employee_no。"
+        "创建或修订接口脚本草稿。按执行顺序提供步骤，可附已发送响应，查看提取、断言和下游传值建议。"
+        "所属应用（PASO）和环境仅使用已有记录，支持project_id、project_name或paso。未指定先反问用户，单独用environment_answer提交question_id及选中的env_id、config_mode。",
     ),
     "verify_script_samples": (
         Verify,
         "scripts.write",
         "按样例离线验证草稿。baseline 登记发布基准，diagnostic 只返回本次检查。",
     ),
-    "save_script": (Save, "scripts.write", "按已审阅的修订号和review_id，将草稿发布到原生脚本管理。"),
+    "save_script": (Save, "scripts.write", "按已审阅的修订号和review_id新建平台脚本，按预览补齐脚本标签和公共接口。"),
     "inspect_script_report": (ReportQuery, "reports.read", "查询授权报告及本次运行的失败原因和可引用响应。"),
     "run_script": (
         RunPreview | Submit,
@@ -130,18 +132,20 @@ TOOLS = {
     "create_execution_task": (
         TaskPreview | Submit,
         "tasks.write",
-        "预览并创建平台任务，返回可在任务管理页查找的标识。",
+        "预览并创建平台任务。spec 中的所属应用使用 project_id、project_name 或 paso，未指定时先询问用户。",
     ),
     "set_task_schedule": (Schedule, "tasks.schedule", "按已核对的任务配置和预期摘要，启动或停止调度。"),
     "prepare_script_upload": (
         Open | GetUpload | Upload,
         "imports.write",
-        "建立上传会话、交接具名字节或查询用户上传的文件。",
+        "打开会话时若返回EMPLOYEE_NO_REQUIRED，先询问用户工号并用原请求键补传employee_no。"
+        "建立上传会话。只接受已有应用的project_id、唯一全名project_name或标识paso，未指定时先询问用户。上传后返回上传账号。",
     ),
     "start_script_import": (
         Start,
         "imports.write",
-        "将已有file_id的Python或JMX静态转换为草稿，查看无法等价转换的项目。",
+        "使用会话返回的project_id和file_id新建草稿。完整导入JMX默认使用Jmeter导入标签，"
+        "保留停用步骤并跳过执行，未匹配的环境跳过绑定。传enabled_only=true可仅导入启用项并确认缺失的环境。",
     ),
     "get_script_import": (GetImport, "imports.read", "查看导入结果、来源位置、函数映射、草稿版本和待补信息。"),
 }

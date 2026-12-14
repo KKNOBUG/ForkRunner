@@ -64,7 +64,10 @@ async def enqueue(ctx: Any, key: str, fingerprint: str, source: dict) -> dict:
         "fingerprint": fingerprint,
         "project_id": project_id,
         "items": [],
-        "result": {"import_id": key, "project_id": project_id, "status": "queued", "progress": 0, "issues": []},
+        "result": {
+            "import_id": key, "project_id": project_id, "status": "queued", "progress": 0,
+            "issues": [], "uploader": source["main"].get("uploader"),
+        },
     }
     if not await ctx.store.cas("import", key, 0, job):
         job = await ctx.store.get("import", key)

@@ -24,7 +24,7 @@
 | 多份独立脚本串联（`chain`） | 每份脚本各有 `case_id`，另有一个 `chain_id`、执行顺序和绑定清单 | 新增串联执行服务，各脚本保留自己的报告。单独运行某个脚本时，由调用方提供声明的外部输入 |
 | 导入一组互相独立的测试（`collection`） | 多个可单独编辑的脚本 | 各自运行。导入器按独立测试函数或线程组拆候选；只有用户确认了串联意图才建立链 |
 
-沿用两个可独立部署的 MCP 门面。编排门面提供查询、草稿、验证、发布、报告、真实执行、创建任务和启停调度八个工具。导入门面提供文件交接、提交导入和查询导入三个工具。两个门面使用同一用户身份和同一份后端草稿。Agent 把自然语言转成结构化意图，FastAPI 校验并持久化，Celery 承接后台执行，Beat 扫描到期任务。
+ScriptRunner 通过一个 MCP 入口提供 11 个工具。脚本管理提供查询、草稿、验证、发布、报告、真实执行、创建任务和启停调度八个工具。脚本导入提供文件交接、提交导入和查询导入三个工具。所有工具共享同一授权身份和后端草稿，各自校验所需权限。Agent 把自然语言转成结构化意图，FastAPI 校验并持久化，Celery 承接后台执行，Beat 扫描到期任务。
 
 用户按顺序描述多个接口且要求串起来时，默认生成一份多步骤脚本（single），即使用户没有填写变量名、JSONPath 或 bindings 也要开始推断。明确要求多份脚本独立管理并前后传值时才使用 chain。两种模式共用下游入参匹配、真实响应取证及规则选择流程。
 
@@ -474,12 +474,12 @@ converted 表示选定范围完成转换；partial 表示已有草稿且仍存�
 
 | 用途 | Python 来源示例 | JMeter 来源示例 | 平台调用与等价条件 |
 |---|---|---|---|
-| 今天的日期、日期偏移 | `datetime.now().strftime('%Y-%m-%d')`、`date.today().isoformat()` | `${__time(yyyy-MM-dd,)}` | `generate_datetime(fmt='%Y-%m-%d')`。对 `(date.today()+timedelta(days=1)).isoformat()` 可加 `day=1`。JMeter 的 `MM` 与 `mm` 分别对应月与分；周历年 `YYYY`、自定义别名、时区或区域依赖项须取得等价定义。`__timeShift` 的基准日期、时长和时区逐项校验，首批不做通用替换。 |
+| 今天的日期、日期偏移 | `datetime.now().strftime('%Y-%m-%d')`、`date.today().isoformat()` | `${__time(yyyy-MM-dd,)}` | JMeter 导入使用 `generate_datetime(fmt=22)`，Python 导入保留 `generate_datetime(fmt='%Y-%m-%d')`。对 `(date.today()+timedelta(days=1)).isoformat()` 可加 `day=1`。JMeter 的 `MM` 与 `mm` 分别对应月与分；周历年 `YYYY`、自定义别名、时区或区域依赖项须取得等价定义。`__timeShift` 的基准日期、时长和时区逐项校验，首批不做通用替换。 |
 | 小数秒 | `datetime.now().strftime('%H:%M:%S.%f')` | `${__time(HH:mm:ss.SSS,)}` | Python 用 `generate_datetime(fmt='%H:%M:%S.%f', is_microsecond=True)` 保留六位微秒。JMeter 用 `generate_datetime_milliseconds(fmt='%H:%M:%S.%f')` 输出三位毫秒。 |
 | Unix 时间戳 | `time.time_ns() // 1_000_000` | `${__time()}`、`${__time(/1000,)}` | 前两种毫秒写法用 `generate_epoch_milliseconds()`；JMeter 除以 1000 的写法用 `generate_epoch_milliseconds(divisor=1000)` 取整秒。校验正整数除数及源类型范围。旧 `generate_timestamp()` 的单位及纪元计算不同。 |
 | 闭区间随机整数 | `random.randint(1,9)`、`random.randrange(1,10)` | `${__Random(1,9,)}` | `generate_random_int(min_=1, max_=9)`。对步长为 1 的非空整数 `randrange`，先将排他上界减 1。校验 JMeter 版本支持的整数边界；Python 数值与 JMeter 十进制文本在消费者处分别按原类型渲染。 |
 | 指定小数位的随机数 | `round(random.uniform(1,9), 2)` | 首批无对应内置写法 | `generate_random_float(min_=1, max_=9, num_=2)`。保留数值类型。裸 `uniform` 或 `random.random()` 不含四舍五入；要求字符串固定显示两位时还需格式化规则。 |
-| 定长随机字符串 | `''.join(random.choices('0123456789', k=6))` | `${__RandomString(6,0123456789,)}` | `generate_random_string(length=6, alphabet='0123456789')`。要求显式非空字符集、有放回抽取并保留重复字符的权重。首批跨语言按可往返的 ASCII 字符及 0–4096 长度验收。JMeter 省略或留空字符集有自己的默认语义，不能补成平台默认数字。 |
+| 定长随机字符串 | `''.join(random.choices('0123456789', k=6))` | `${__RandomString(6,0123456789,)}` | JMeter 显式给出全部十个数字且各出现一次时，使用 `generate_random_string(length=6)`。其他字符集保留 `alphabet` 参数，有放回抽取并保留重复字符的权重。首批跨语言按可往返的 ASCII 字符及 0–4096 长度验收。JMeter 省略或留空字符集有自己的默认语义，不能补成平台默认数字。 |
 | UUID | `str(uuid.uuid4())` | `${__UUID}`、`${__UUID()}` | `generate_uuid()` 生成带连字符的小写 UUID v4 文本。`uuid.uuid4().hex` 要求 32 个无连字符字符，需有对应的格式规则后启用。 |
 
 `generate_datetime`、`generate_random_int` 和 `generate_uuid` 已有原生实现。毫秒格式、Unix 毫秒与可指定字符集的辅助方法已随 `0d4a471b` 加入本地分支。该提交的导入与函数测试共 16 项，通过预览和原生渲染器验证了已支持的子集。Python 静态转换、MCP 编排和各运行入口的端到端验证列入后续里程碑。能力目录以显式映射及部署版本发布，列明签名、参数范围、输出类型和适用位置。原生函数选择器按反射列出的方法还需经过这层校验。编译器只生成函数名和已编码的字面量关键字参数，并用原生解析器验证可往返。外部文本中长得像原生调用的内容也须保留其来源语言的字面语义。[平台函数实现](../common/generate_utils.py) · [原生函数解析](../applications/autotest/services/autotest_runtime/placeholders/functions.py) · [JMeter 时间函数实现](https://github.com/apache/jmeter/blob/rel/v5.6.3/src/functions/src/main/java/org/apache/jmeter/functions/TimeFunction.java)
@@ -530,7 +530,7 @@ JMeter 的 `YMD/HMS/YMDHMS` 等别名可由运行属性覆盖。导入时按源�
 
 ## 7. 后端开发清单与接入点
 
-两个 MCP 门面可分别发布为 `/mcp/scripts`、`/mcp/imports`，通过 HTTPS Streamable HTTP 使用官方 SDK，共享 DTO 与版本策略。对外先测试一个固定的协议兼容基线（如 2025-11-25），握手协商版本，按上线里程碑开放工具和能力。MCP 服务、FastAPI 与 Worker 的依赖和发布可以分开，SDK 版本与运行时兼容性在 M1 固定。业务实现建议放在 `applications/autotest` 下的独立 schema、model、service 和 view 中，Celery 任务加入现有 worker 注册。前端接入范围包含当前调试响应交接、复杂树读写、文件交接、发布进度、运行环境选择及链任务的列表和详情。
+统一 MCP 服务发布为 `/mcp`，受保护资源发现地址为 `/.well-known/oauth-protected-resource/mcp`，通过 HTTPS Streamable HTTP 使用官方 SDK，共享 DTO 与版本策略。对外先测试一个固定的协议兼容基线（如 2025-11-25），握手协商版本，按上线里程碑开放工具和能力。MCP 服务、FastAPI 与 Worker 的依赖和发布可以分开，SDK 版本与运行时兼容性在 M1 固定。业务实现建议放在 `applications/autotest` 下的独立 schema、model、service 和 view 中，Celery 任务加入现有 worker 注册。前端接入范围包含当前调试响应交接、复杂树读写、文件交接、发布进度、运行环境选择及链任务的列表和详情。
 
 **授权与凭证。** 当前 FastAPI 中间件读取平台 `token` 请求头。远程 MCP 的授权服务需支持资源元数据发现及授权码流程，公共客户端用 PKCE。网关验证签发者、资源受众、有效期、授权范围与撤销状态，向后端换取绑定同一用户、仅面向后端的短期凭证。对每次调用取三者交集：客户端获准动作、该用户真实路由权限、对象在对应资源族的数据范围。建议分别授权 `scripts.read/scripts.write/scripts.execute/tasks.read/tasks.write/tasks.schedule/imports.read/imports.write/reports.read`。执行或启用操作同时复核底层用例的可执行范围；文件读取、任务详情和报告下钻不因已知 ID 而放宽。授权失败按 HTTP 挑战和状态返回；已授权工具的业务失败再使用 §2 错误包装。[现有中间件](../core/middlewares/auth_middleware.py) · [角色规则](../applications/base/services/permission_rule.py) · [MCP 授权规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)
 

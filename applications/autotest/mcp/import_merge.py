@@ -29,16 +29,32 @@ class MergeConflict(ValueError):
     """表示来源更新与用户修订修改了同一项。"""
 
 
-def source_record(result: Conversion, digest: str, job: str) -> dict:
+def full_jmeter_scripts(draft: dict) -> list[dict]:
+    """找出按完整计划导入的JMeter来源脚本。
+
+    :param draft: 可含多个来源的草稿
+    :return: 完整导入的脚本基线
+    """
+    # 旧来源快照没有格式字段，只对已登记的导入基线按转换器生成的键识别格式。
+    return [
+        script for source in draft.get("import_sources", {}).values() if not source.get("enabled_only")
+        for script in source["scripts"]
+        if source.get("format") == "jmeter" or ("format" not in source and script["script_key"].startswith("jmx_"))
+    ]
+
+
+def source_record(result: Conversion, digest: str, job: str, source_format: str) -> dict:
     """保留本次原始转换基线以便后续补件对账。
 
     :param result: 静态转换清单
     :param digest: 主文件指纹
     :param job: 本次导入任务键
+    :param source_format: 主文件格式
     :return: 来源标识以及按草稿模式规范化的脚本、绑定和固定诊断
     """
     return {
         "source_digest": digest,
+        "format": source_format,
         "import_id": job,
         "scripts": [dump(Script.model_validate(s)) for s in result.scripts],
         "bindings": [dump(Binding.model_validate(b)) for b in result.bindings],
@@ -128,6 +144,7 @@ async def merge_target(
     :return: 成功后的草稿预览或另存独立草稿的原因
     :raises ToolError: 目标不可见
     """
+    from .draft_environment import resolve_environments
     from .drafts import acquire, get_draft, initial_baselines, preview, refresh, release
 
     old = await get_draft(ctx, target.draft_id)
@@ -153,6 +170,7 @@ async def merge_target(
         draft["revision"] += 1
         draft["changes"] = [f"合并来源脚本 {s['name']}" for s in incoming["scripts"]]
         draft.pop("publication", None)
+        await resolve_environments(ctx, draft)
         initial_baselines(draft)
         refresh(draft)
     except MergeConflict as error:

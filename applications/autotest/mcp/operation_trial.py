@@ -13,6 +13,7 @@ from .drafts import get_draft
 from .errors import ToolError
 from .operation_catalog import BASE
 from .operation_policy import check_slots, digest, inspect_tree, reject
+from .parameter_text import adapt_legacy_parameters
 
 
 async def trial_request(ctx: Any, target: dict, options: dict) -> tuple[dict, dict]:
@@ -103,6 +104,12 @@ async def trial_request(ctx: Any, target: dict, options: dict) -> tuple[dict, di
         env_id=env["env_id"],
         session_variables=[{"key": k, "value": v} for k, v in variables.items()],
     )
+    adapt_legacy_parameters(
+        body["session_variables"],
+        body.get("request_header"),
+        body.get("request_params"),
+        body.get("request_form_urlencoded"),
+    )
     return (
         {
             **preview,
@@ -138,7 +145,9 @@ async def send_trial(ctx: Any, target: dict, options: dict, expected: str) -> di
         "method": body["request_method"],
         "url": preview["resolved_environments"][0]["path"],
         "body": redact(actual.get("body")),
-        "body_kind": "json" if body.get("request_args_type") == "json" else "none",
+        "body_kind": {"json": "json", "xml": "xml", "raw": "text", "x-www-form-urlencoded": "form_urlencoded"}.get(
+            body.get("request_args_type"), "none"
+        ),
         "query": redact(actual.get("params") or {}),
         "headers": redact(actual.get("headers") or {}),
     }

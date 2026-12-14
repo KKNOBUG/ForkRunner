@@ -4,8 +4,10 @@ import asyncio
 from copy import deepcopy
 from typing import Any
 
+from pydantic import ValidationError
+
 from .draft_rules import digest, issue, step_entries
-from .draft_schema import NewDraft
+from .draft_schema import TCP_NATIVE_FIELDS, NewDraft, Tcp, dump
 from .errors import ToolError
 
 
@@ -72,6 +74,7 @@ def copy_node(node: dict, old: dict, diagnostics: list[dict], definitions: dict)
     key = definitions.get(step_id, "step_" + str(step_id))
     formats = {
         "HTTP请求": "http",
+        "TCP请求": "tcp",
         "引用接口": "public_api_ref",
         "等待控制": "wait",
         "循环结构": "loop",
@@ -101,9 +104,8 @@ def copy_node(node: dict, old: dict, diagnostics: list[dict], definitions: dict)
             "database_operates",
             "request_form_file",
             "request_form_data",
-            "request_port",
         )
-    ):
+    ) or (kind != "tcp" and node.get("request_port")):
         raise ToolError("UNSUPPORTED_COPY", "原生节点包含无法无损复制的执行字段", {"step_id": step_id})
     if kind in {"http", "public_api_ref"}:
         if kind == "public_api_ref":
@@ -113,6 +115,7 @@ def copy_node(node: dict, old: dict, diagnostics: list[dict], definitions: dict)
             forms = {
                 "json": "json",
                 "raw": "text",
+                "xml": "xml",
                 "none": "none",
                 "x-www-form-urlencoded": "form_urlencoded",
             }
@@ -130,6 +133,7 @@ def copy_node(node: dict, old: dict, diagnostics: list[dict], definitions: dict)
                     {
                         "json": "request_body",
                         "raw": "request_text",
+                        "xml": "request_text",
                         "x-www-form-urlencoded": "request_form_urlencoded",
                     }[mode]
                 )
@@ -169,6 +173,22 @@ def copy_node(node: dict, old: dict, diagnostics: list[dict], definitions: dict)
                 rules.append(item)
             if rules:
                 step[label] = rules
+    elif kind == "tcp":
+        if node.get("assert_validators"):
+            raise ToolError("UNSUPPORTED_COPY", "复制失败, TCP步骤含暂不支持的断言")
+        fields = {field: node[field] for field in TCP_NATIVE_FIELDS if node.get(field) is not None}
+        try:
+            step.update(tcp=dump(Tcp.model_validate(fields)), project_id=node["request_project_id"])
+        except ValidationError as exc:
+            raise ToolError("UNSUPPORTED_COPY", "复制失败, TCP报文或提取规则超出支持范围") from exc
+        # 原生步骤只保存逻辑标识，不能据此在多个环境间推断原绑定。
+        previous = old.get(key, {})
+        env = previous.get("env_ref")
+        if (
+            env and previous.get("project_id") == step["project_id"]
+            and env["config_mode"] == node.get("request_config_mode")
+        ):
+            step["env_ref"] = env
     elif kind == "wait":
         step["seconds"] = node["wait"]
     elif kind == "loop":
@@ -272,6 +292,7 @@ async def copy_case(ctx: Any, args: dict) -> dict:
                 NewDraft.model_validate(
                     {
                         "request_id": args["request_id"],
+                        "employee_no": args.get("employee_no"),
                         "project_id": args["project_id"],
                         "scripts": [spec],
                         "inputs": inputs,
@@ -309,7 +330,10 @@ async def copy_case(ctx: Any, args: dict) -> dict:
     return await create(
         ctx,
         NewDraft.model_validate(
-            {"request_id": args["request_id"], "project_id": args["project_id"], "scripts": [spec]}
+            {
+                "request_id": args["request_id"], "employee_no": args.get("employee_no"),
+                "project_id": args["project_id"], "scripts": [spec],
+            }
         ),
         import_issues=diagnostics,
     )

@@ -9,11 +9,13 @@ from tortoise.exceptions import OperationalError
 
 from applications.autotest.dependencies import AutoTestServices, DependAutoTestServices
 from applications.autotest.schemas.autotest_jmeter_import_schema import JmeterPreviewResponse
+from applications.autotest.services.autotest_jmeter_environment import match_jmeter_environments
 from applications.autotest.services.autotest_jmeter_import import (
     JMX_MAX_BYTES,
     import_jmeter_preview,
     validate_jmeter_import_target,
 )
+from applications.autotest.services.autotest_jmeter_tag import jmeter_tag_ids
 from configure import LOGGER
 from core.exceptions import NotFoundException, ParameterException
 from core.responses import BaseResponse, FailureResponse, NotFoundResponse, SuccessResponse
@@ -37,7 +39,7 @@ async def preview_jmeter_script(
         case_tags: Annotated[list[PositiveInt] | None, Form(description="用户脚本标签，可重复提交同名表单项")] = None,
         request_config_mode: Annotated[str | None, Form(
             min_length=1, max_length=64,
-            description="目标应用的HTTP配置标识，可在保存前补选。相对路径使用配置寻址，绝对地址保留JMX中的目标。",
+            description="指定配置标识时用于HTTP及TCP请求，HTTP保留绝对地址。未指定时按地址匹配当前应用的唯一可用配置，未命中可在保存前补选。",
         )] = None,
         scope: DataScope = DependTagScope,
         services: AutoTestServices = DependAutoTestServices,
@@ -49,7 +51,7 @@ async def preview_jmeter_script(
     :param file: 测试计划文件
     :param case_project: 目标应用ID
     :param case_tags: 用户脚本标签ID列表
-    :param request_config_mode: HTTP请求环境配置标识
+    :param request_config_mode: HTTP及TCP请求环境配置标识
     :param scope: 当前用户的数据权限范围
     :param services: 自动化测试服务
     :return: 候选脚本及其来源、转换提示和统计信息
@@ -59,8 +61,14 @@ async def preview_jmeter_script(
             raise ParameterException(message="导入失败, 请选择.jmx文件")
         tags = case_tags or []
         await validate_jmeter_import_target(case_project, tags, request_config_mode, scope, services)
+        if not tags:
+            existing = await jmeter_tag_ids({case_project}, scope, services)
+            if case_project in existing:
+                tags = [existing[case_project]]
         content = await file.read(JMX_MAX_BYTES + 1)
         data = await run_in_threadpool(import_jmeter_preview, content, case_project, tags, request_config_mode)
+        if request_config_mode is None and data["scripts"]:
+            await match_jmeter_environments(data, case_project, scope, services)
     except NotFoundException:
         LOGGER.error(f"导入JMeter脚本失败, case_project={case_project}\n{traceback.format_exc()}")
         return NotFoundResponse(message=f"未找到[id={case_project}]的应用记录，请稍后重试")

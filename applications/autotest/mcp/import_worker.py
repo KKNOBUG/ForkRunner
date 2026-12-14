@@ -55,7 +55,7 @@ def main() -> None:
                 name: (item["file_id"], base64.b64decode(item["content_base64"], validate=True))
                 for name, item in payload["dependencies"].items()
             }
-            convert_jmeter(data, source["project_id"], deps, result)
+            convert_jmeter(data, source["project_id"], deps, result, enabled_only=source.get("enabled_only", False))
         reply = json.dumps({"result": asdict(result)}, ensure_ascii=False).encode()
         if len(reply) > MAX_OUTPUT:
             raise ToolError("INVALID_ARGUMENT", "导入失败, 展开的脚本或来源清单过大")

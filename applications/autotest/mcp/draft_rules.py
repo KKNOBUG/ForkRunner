@@ -8,6 +8,8 @@ import re
 from collections.abc import Iterator
 from typing import Any
 
+from common.generate_utils import GENERATE, MAX_RANDOM_STRING_LENGTH
+
 
 PATH_TOKEN = re.compile(r"(?:\.([\w-]+)|\[([0-9]+)\])")
 VARIABLE = re.compile(r"\$\{([A-Za-z][A-Za-z0-9_]{0,63})\}")
@@ -256,7 +258,7 @@ def valid_generator(name: str, kw: dict) -> bool:
         return (
             set(kw) <= {"length", "alphabet"}
             and type(n) is int
-            and 0 <= n <= 4096
+            and 0 <= n <= MAX_RANDOM_STRING_LENGTH
             and isinstance(alphabet, str)
             and 0 < len(alphabet) <= 256
         )
@@ -269,7 +271,8 @@ def valid_generator(name: str, kw: dict) -> bool:
         return (
             set(kw) <= allowed
             and (
-                isinstance(fmt, str) and 0 < len(fmt) <= 128 or type(fmt) is int and fmt in {21, 22, 41, 42, 51}
+                isinstance(fmt, str) and 0 < len(fmt) <= 128
+                or name == "generate_datetime" and type(fmt) is int and fmt in GENERATE.formats
             )
             and type(kw.get("day", 0)) is int
             and abs(kw.get("day", 0)) <= 3650

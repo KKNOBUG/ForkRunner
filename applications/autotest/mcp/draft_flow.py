@@ -53,6 +53,13 @@ def proposal_candidates(draft: dict) -> list[dict]:
     observed = draft.get("observations", [])
     hints = list(draft.get("input_hints", []))
     scopes = {step["step_key"] for _, step, _ in entries if step.get("skipped")}
+    # JMX原文中已给定的空串和变量有明确语义，不能当成等待推断的空白入参。
+    imported_bodies = {
+        step["step_key"]: step["request"]["body"]
+        for source in draft.get("import_sources", {}).values() if source.get("format") == "jmeter"
+        for _, step, _ in step_entries(source["scripts"])
+        if step.get("request", {}).get("body_kind") == "json"
+    }
     generated_targets = {
         digest({"script_key": script["script_key"], **dest})
         for script in draft["scripts"]
@@ -62,15 +69,19 @@ def proposal_candidates(draft: dict) -> list[dict]:
     for script, step, _ in entries:
         req = step.get("request") or {}
         body_fields = {}
-        stack = [("", req.get("body"))]
+        stack = [("", req.get("body"), imported_bodies.get(step["step_key"]))]
         while stack:
-            pointer, node = stack.pop()
+            pointer, node, original = stack.pop()
+            if node == original:
+                continue
             if isinstance(node, dict):
+                old = original if isinstance(original, dict) else {}
                 stack.extend(
-                    (pointer + "/" + str(k).replace("~", "~0").replace("/", "~1"), v) for k, v in node.items()
+                    (pointer + "/" + str(k).replace("~", "~0").replace("/", "~1"), v, old.get(k)) for k, v in node.items()
                 )
             elif isinstance(node, list):
-                stack.extend((pointer + "/" + str(i), v) for i, v in enumerate(node))
+                prior = original if isinstance(original, list) else []
+                stack.extend((pointer + "/" + str(i), v, prior[i] if i < len(prior) else None) for i, v in enumerate(node))
             elif pointer:
                 body_fields[pointer] = node
         for part, fields in (
@@ -377,6 +388,7 @@ def verify_samples(draft: dict, verification: Any) -> dict:
     :return: 检查结果和脱敏前的请求演算
     """
     from applications.autotest.services.autotest_runtime.exchange.assert_compare import AssertionCompare
+    from applications.autotest.services.autotest_runtime.exchange.extractors import Extractors
 
     samples = list(draft.get("samples", []))
     obs_by_id = {o["observation_id"]: o for o in draft["observations"]}
@@ -503,6 +515,20 @@ def verify_samples(draft: dict, verification: Any) -> dict:
                     {**location, "kind": "binding", "binding_key": binding["binding_key"], "status": status}
                 )
             sample = lookup.get((scene, key, path))
+            for rule in (step.get("tcp") or {}).get("extract_variables", []):
+                text = ((sample or {}).get("response") or {}).get("body")
+                status = "unverified"
+                if isinstance(text, str) and not scope:
+                    try:
+                        Extractors.extract_from_source(
+                            source=rule["source"], expr=rule["expr"], range_type=rule["scope"],
+                            index=rule["index"], response_text=text,
+                        )
+                    except ValueError:
+                        status = "failed"
+                    else:
+                        status = "passed"
+                checks.append({**location, "kind": "extract", "name": rule["name"], "status": status})
             for rule in step.get("extracts", []):
                 present = sample and rule["source"].split("_", 1)[0] in sample and not scope
                 status = (

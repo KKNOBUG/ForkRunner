@@ -80,9 +80,10 @@ def _apply_csv_rows(
     ):
         raise CsvNeedsInput("有限行数、EOF 行为或列名无法直接映射")
     step = script["steps"][0]
-    request = step["request"]
+    request = step.get("request")
     if (
-        request["body_kind"] not in {"none", "form_urlencoded"}
+        not request
+        or request["body_kind"] not in {"none", "form_urlencoded"}
         or step.get("extracts")
         or len(step["assertions"]) != 2
     ):
