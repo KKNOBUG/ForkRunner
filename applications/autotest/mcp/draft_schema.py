@@ -14,10 +14,12 @@ from .project_selection import ProjectSelection
 
 Key = Annotated[str, StringConstraints(pattern=r"^[A-Za-z][A-Za-z0-9_]{0,63}$")]
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
+EnvironmentName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
 Revision = Annotated[int, Field(ge=1, strict=True)]
 Source = Literal["request_json", "response_json", "request_headers", "response_headers", "response_status"]
 ValueType = Literal["string", "integer", "number", "boolean", "object", "array", "null"]
 Mode = Literal["single", "collection", "chain"]
+DraftOnly = Annotated[bool, Field(strict=True, description="仅用户明确要求只预览、只建草稿或暂不保存时传 true。创建脚本默认直接保存。")]
 
 
 class DTO(BaseModel):
@@ -63,7 +65,7 @@ class TcpExtract(DTO):
 
     name: Key
     source: Literal["response text"]
-    scope: Literal["SOME"]
+    scope: Literal["SOME"] = "SOME"
     index: int = Field(strict=True, ge=1, le=1)
     expr: str = Field(max_length=512)
 
@@ -134,10 +136,38 @@ TCP_NATIVE_FIELDS = Tcp.model_fields.keys() - {"request_url", "request_port"}
 
 class Extract(DTO):
     name: Key
-    source: Source
-    expr: str = Field(min_length=1, max_length=512)
+    source: Source | Literal["request_xml", "response_xml"]
+    scope: Literal["SOME", "ALL"] = Field("SOME", description="默认按 JSONPath 或 XPath 提取部分，仅明确要求整个来源时选 ALL")
+    expr: str | None = Field(None, max_length=512)
     match: Literal["one", "index"] = "one"
     index: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def normalize_expression(self) -> "Extract":
+        """为整段提取补齐根路径并将常见XPath写法转换为原生相对路径。
+
+        :return: 供样例验证和正式保存共用的规则
+        :raises ValueError: 部分提取缺少表达式
+        """
+        xml = self.source.endswith("_xml")
+        if self.scope == "ALL":
+            self.expr = "." if xml else "$"
+            return self
+        if not self.expr or not self.expr.strip():
+            raise ValueError("提取部分时请填写提取表达式")
+        if not xml:
+            return self
+        # 平台通过ElementTree查询相对根节点的路径，叶子元素直接返回文本。
+        path = self.expr.strip().removesuffix("/text()")
+        if path.startswith("//"):
+            path = "." + path
+        elif path.startswith("/"):
+            root, _, child = path[1:].partition("/")
+            if not root or "[" in root or root.startswith("@"):
+                raise ValueError("请提供相对于根节点的 XPath")
+            path = "./" + child if child else "."
+        self.expr = path
+        return self
 
 
 class Assertion(DTO):
@@ -189,6 +219,7 @@ class Step(DTO):
     project_id: PositiveInt | None = None
     asset_case_id: PositiveInt | None = None
     env_ref: Env | None = None
+    env_name: EnvironmentName | None = Field(None, description="当前步骤的执行环境名，覆盖草稿默认环境")
     request: Http | None = None
     tcp: Tcp | None = None
     extracts: list[Extract] = Field(default_factory=list, max_length=128)
@@ -207,9 +238,9 @@ class Step(DTO):
         """
         common = {"step_key", "name", "kind", "skipped"}
         allowed = {
-            "http": {"project_id", "asset_case_id", "env_ref", "request", "extracts", "assertions"},
-            "tcp": {"project_id", "env_ref", "tcp"},
-            "public_api_ref": {"project_id", "asset_case_id", "env_ref", "extracts", "assertions"},
+            "http": {"project_id", "asset_case_id", "env_ref", "env_name", "request", "extracts", "assertions"},
+            "tcp": {"project_id", "env_ref", "env_name", "tcp"},
+            "public_api_ref": {"project_id", "asset_case_id", "env_ref", "env_name", "extracts", "assertions"},
             "loop": {"loop", "children"},
             "if": {"branches"},
             "wait": {"seconds"},
@@ -346,9 +377,14 @@ class FieldRule(DTO):
 
 class NewDraft(DTO, OperatorInput, ProjectSelection):
     request_id: Name
+    draft_only: DraftOnly = False
+    env_name: EnvironmentName | None = Field(None, description="用户指定的默认执行环境名，独立于报文内的业务字段")
     action: Literal["create"] = "create"
     mode: Mode = "single"
-    scripts: list[Script] = Field(min_length=1, max_length=32)
+    scripts: list[Script] = Field(
+        min_length=1, max_length=32,
+        description="脚本数组，含 script_key、name、case_attr 和 steps。HTTP 步骤用 step_key、name、kind=http、request(method,url,body)、extracts。不同应用的步骤传 project_id。",
+    )
     inputs: list[Input] = Field(default_factory=list)
     bindings: list[Binding] = Field(default_factory=list)
     samples: list[Sample] = Field(default_factory=list)
@@ -379,11 +415,12 @@ class Edit(DTO):
 
 
 class EnvironmentNames(DTO):
-    """根据环境追问补充名称和相对路径缺少的服务地址。"""
+    """按名称选择环境或确认新增固定地址的配置。"""
 
     question_id: Name
-    env_name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
-    config_name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
+    env_name: EnvironmentName
+    config_name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)] | None = None
+    confirm_create: bool = Field(False, strict=True, description="仅在用户确认配置名称和新增操作后传 true")
     origin: str | None = Field(default=None, max_length=140)
 
 
@@ -397,6 +434,7 @@ class EnvironmentChoice(DTO):
 
 class RevisionInput(DTO):
     request_id: Name
+    draft_only: DraftOnly = False
     action: Literal["revise"]
     draft_id: Name
     expected_revision: Revision
@@ -405,7 +443,9 @@ class RevisionInput(DTO):
     input_hints: list[Hint] = Field(default_factory=list)
     field_rules: list[FieldRule] = Field(default_factory=list)
     decisions: list[Decision] = Field(default_factory=list)
-    environment_answer: EnvironmentNames | EnvironmentChoice | None = None
+    environment_answer: EnvironmentNames | EnvironmentChoice | None = Field(
+        None, description="按 question_id 回复。选择已有配置传 env_id 和 config_mode。确认新增传 env_name、config_name 和 confirm_create=true。"
+    )
 
 
 class Fixture(DTO):

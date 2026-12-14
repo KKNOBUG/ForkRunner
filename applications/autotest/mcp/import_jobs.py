@@ -55,7 +55,7 @@ async def enqueue(ctx: Any, key: str, fingerprint: str, source: dict) -> dict:
         raise ToolError("REQUEST_KEY_REUSED", "导入失败, 同一请求键对应其他文件清单")
     grant = ctx.delegated
     actor = {"owner": ctx.user_id, "token_version": version, "kind": grant["kind"]}
-    if grant["kind"] == "oauth":
+    if grant["kind"] in {"oauth", "integration"}:
         actor["grant_key"] = grant["key"]
     job = {
         "phase": "queued",

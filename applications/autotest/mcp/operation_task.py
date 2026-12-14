@@ -275,13 +275,16 @@ async def _execution_user(
         raise ToolError("FORBIDDEN", "执行失败, 此任务尚未绑定有效调度授权")
     subject = delegation if automated else manual_request
     query = {} if automated else {"username__iexact": actor}
+    grant = None
     if subject:
-        query.update(id=subject["user_id"], token_version=subject["token_version"])
+        grant = subject.get("grant" if automated else "delegation")
+        query["id"] = subject["user_id"]
+        if not grant or grant.get("kind") != "integration":
+            query["token_version"] = subject["token_version"]
     user = await User.filter(state__not=1, **query).first()
     if user is None or (automated and not task.task_enabled):
         raise ToolError("FORBIDDEN", "执行失败, 已停用任务或执行授权已失效")
     if subject:
-        grant = subject.get("grant" if automated else "delegation")
         if not grant or not await schedule_grant_valid(grant, user.id):
             raise ToolError("FORBIDDEN", "执行失败, 受托授权已撤销")
     if publish:

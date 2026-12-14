@@ -109,10 +109,14 @@ def preview(draft: dict) -> dict:
                 "scope": list(scope),
                 "asset_case_id": s.get("asset_case_id"),
                 "env_ref": s.get("env_ref"),
+                "project_id": s.get("project_id") or script.get("project_id") or draft["project_id"],
                 "assertions": len(s.get("assertions", [])),
                 "extracts": len(s["tcp"].get("extract_variables", []) if s.get("tcp") else s.get("extracts", [])),
                 "assertion_rules": s.get("assertions", []),
-                "extract_rules": s["tcp"].get("extract_variables", []) if s.get("tcp") else s.get("extracts", []),
+                "extract_rules": [
+                    {"scope": "SOME", **rule}
+                    for rule in (s["tcp"].get("extract_variables", []) if s.get("tcp") else s.get("extracts", []))
+                ],
                 "request_target": {
                     k: v for k, v in s["tcp"].items() if k.startswith("tcp_") or k == "request_args_type"
                 } if s.get("tcp") else {
@@ -125,6 +129,7 @@ def preview(draft: dict) -> dict:
             {
                 "script_key": script["script_key"],
                 "name": script["name"],
+                "case_attr": script.get("case_attr"),
                 "project_id": script.get("project_id") or draft["project_id"],
                 "steps": steps,
                 "generated_values": script.get("generated_values", []),
@@ -148,6 +153,9 @@ def preview(draft: dict) -> dict:
         )
     }
     info["uploads"] = upload_history(draft)
+    info["auto_save"] = draft.get("auto_save", False)
+    if draft.get("publication"):
+        info.update({k: draft["publication"][k] for k in ("publication_id", "cases", "chain_id") if k in draft["publication"]})
     if "operator" in draft:
         info["operator"] = draft["operator"]
     obs = [{k: v for k, v in o.items() if k != "source"} for o in draft.get("observations", [])]
@@ -160,6 +168,10 @@ def refresh(draft: dict) -> None:
     :param draft: 即将写入的快照
     :return: 无
     """
+    if draft.get("auto_save"):
+        for script in draft["scripts"]:
+            if not script.get("case_attr"):
+                script["case_attr"] = "正案例"
     draft["publication_defaults"] = publication_defaults(draft)
     environment_issues = draft.get("environment_issues", [])
     awaiting = {key for problem in environment_issues for key in problem["affected_keys"]}
@@ -220,7 +232,7 @@ def refresh(draft: dict) -> None:
             "prompt": i["message"],
             "choices": i.get("choices", []),
             "allow_text": i.get("allow_text", False),
-            **{k: i[k] for k in ("project_id", "origin", "protocol") if k in i},
+            **{k: i[k] for k in ("project_id", "origin", "protocol", "env_name", "can_create") if k in i},
             "affected_keys": i.get("affected_keys", []),
         }
         for i in issues
@@ -284,7 +296,9 @@ async def create(
         "draft_id": key,
         "revision": 1,
         "schema_version": 1,
+        "auto_save": not data.draft_only,
         "project_id": data.project_id,
+        "env_name": data.env_name,
         **data.attribution(),
         "mode": data.mode,
         "scripts": [dump(s) for s in data.scripts],
@@ -336,6 +350,7 @@ async def create_import_draft(
     incoming = NewDraft.model_validate(
         {
             "request_id": import_id,
+            "draft_only": True,
             "project_id": project_id,
             "mode": mode or ("single" if len(scripts) == 1 else "collection"),
             "scripts": scripts,
@@ -526,6 +541,9 @@ async def revise(ctx: Any, data: RevisionInput) -> dict:
     if not has_edits and not data.environment_answer:
         raise ToolError("INVALID_ARGUMENT", "请提供要修订的内容")
     draft = deepcopy(old)
+    # 只预览、文件导入和已发布脚本的后续编辑均保留为草稿。
+    if data.draft_only or old.get("publication") or old.get("import_sources"):
+        draft["auto_save"] = False
     for edit in data.edits:
         apply_edit(draft, edit)
     for hint in data.input_hints:

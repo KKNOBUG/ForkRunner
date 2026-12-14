@@ -31,6 +31,7 @@ class Grant:
     owner: int | None
     scopes: frozenset[str]
     grant_key: str | None = None
+    grant_kind: str = "oauth"
 
 
 grant: ContextVar[Grant] = ContextVar("scriptrunner_mcp_grant")
@@ -53,14 +54,22 @@ def make_server(
         "ScriptRunner" if family == "all" else "ScriptRunner-" + family,
         version="1.0.0",
         instructions=(
-            "先查上下文再编排，使用中文解释预览。用户要求执行时先取得plan_id再提交。"
+            "用户用自然语言要求创建、生成、编排或复制脚本即要求保存正式脚本，无需询问是否保存。"
+            "prepare_script默认自动保存。只询问阻塞创建的必要信息，补齐后继续原草稿。"
+            "收到published后直接用cases报告正式脚本ID，保留未验证提示，不再重复保存。"
+            "提取范围默认选提取部分（SOME）。JSONPath用response_json，XPath用response_xml，仅明确要求整个返回数据时使用ALL。"
+            "用户明确要求只预览或暂不保存时传draft_only=true。保存不代表执行授权。用户要求执行时先取得plan_id再提交。"
             "遇到EMPLOYEE_NO_REQUIRED先向用户询问本次工号，等待本人回答后用原request_id补传employee_no。"
             "不得推测工号或沿用其他会话的回答。工号由用户自报，不能用于登录或授权。"
-            "所属应用和PASO（paso、appPaso）均指project，名称或标识可传paso，禁止把数字标识当成ID。应用和执行环境只能从当前账号可见的已有记录选择，禁止新建、恢复或猜测标识。"
-            "未指定应用时列出已有应用并反问用户，遇到PROJECT_REQUIRED展示候选，收到回答后沿用原请求键。"
-            "未指定环境时即使只有一个候选也要反问。遇到ENV_问题用prepare_script的revise提交"
-            "environment_answer，包含question_id、env_id和config_mode。无可用配置时保留草稿，不得代选。"
-            "发布前展示将补齐的公共接口和脚本标签。"
+            "所属应用和PASO（paso、appPaso）均指project，名称或标识可传paso，禁止把数字标识当成ID。只能选择已有应用，不得创建应用。"
+            "用户说在某应用下创建脚本时，将该应用名或编码传给paso。未指定应用时用get_script_context(kind=projects)获取候选。"
+            "选择应用时，遇到PROJECT_REQUIRED或question要展示prompt并等待用户回答。序号仅对应最近一次choices中的number，"
+            "选定后仅传对应project_id并沿用原请求键。不得把序号当ID，或依据空结果断言应用不存在。"
+            "步骤所属应用可与脚本不同，按步骤PASO查询其project_id。将用户指定的执行环境名传给env_name，保持报文业务字段原值。"
+            "即使环境查询为空也要用完整地址创建草稿。按环境和地址唯一匹配直接使用，未指定环境或多项匹配时询问用户。"
+            "用prepare_script的revise单独回复environment_answer。选择已有配置传question_id、env_id和config_mode。"
+            "缺少配置时询问配置名称，用户明确确认后传question_id、env_name、config_name和confirm_create=true。"
+            "保存后可说明补齐的公共接口和脚本标签。"
             "导入与样例验证不发送业务请求。用原request_id重试相同写操作。"
         ),
     )
@@ -95,7 +104,7 @@ def make_server(
                 shared = auth.owner is None if shared_account is None else shared_account
                 check_operator(name, arguments, required=shared or not ctx.username)
                 ctx.delegated = (
-                    {"kind": "oauth", "key": auth.grant_key} if auth.grant_key else {"kind": "platform"}
+                    {"kind": auth.grant_kind, "key": auth.grant_key} if auth.grant_key else {"kind": "platform"}
                 )
                 data = await dispatch(name, arguments, ctx)
             result = {"ok": True, "data": data}

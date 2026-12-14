@@ -521,7 +521,7 @@ def verify_samples(draft: dict, verification: Any) -> dict:
                 if isinstance(text, str) and not scope:
                     try:
                         Extractors.extract_from_source(
-                            source=rule["source"], expr=rule["expr"], range_type=rule["scope"],
+                            source=rule["source"], expr=rule["expr"], range_type=rule.get("scope", "SOME"),
                             index=rule["index"], response_text=text,
                         )
                     except ValueError:

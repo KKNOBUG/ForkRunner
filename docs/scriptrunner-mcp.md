@@ -69,7 +69,23 @@ ScriptRunner MCP 把平台上的接口、脚本、任务和报告接到支持 MC
 }
 ```
 
-网关需要 OAuth 授权码流程、PKCE S256 和对应端点的 `resource` 参数。请核对具体客户端版本能否传递这些参数。只提供静态密钥的连接方式无法直接使用平台登录令牌。可先用脚本管理工具查询当前账号可见的应用，确认授权可用后再测试导入。
+使用 OAuth 时，客户端需要支持授权码流程、PKCE S256 和对应端点的 `resource` 参数。固定服务连接也可选择下列长期集成令牌，直接使用 HTTP 请求头。
+
+### Dify 长期集成令牌
+
+本机 Docker 部署的 Dify 使用 `http://scripts.sr.internal/mcp`，专用代理转发到 `http://127.0.0.1:8520/mcp`。在服务的「请求头」中设置 `Authorization`，值为 `Bearer <集成令牌>`。Bearer 后有一个空格。切换已有 OAuth 连接时需清除该连接旧的 OAuth 凭证，避免刷新工具时覆盖请求头。保留原服务器标识符并刷新工具列表。
+
+由部署管理员在 `backend/` 下运行以下命令。将用户 ID、网关根地址和输出路径换成实际值。按需重复 `--scope`，只有明确需要所有工具权限时才改用 `--all-scopes`。
+
+```bash
+./.venv/bin/python scripts/mcp_token.py create --owner <用户ID> --name dify --origin http://127.0.0.1:8520 --scope scripts.read --scope imports.read --out <私有目录下的新文件>
+./.venv/bin/python scripts/mcp_token.py list
+./.venv/bin/python scripts/mcp_token.py revoke <撤销标识>
+```
+
+集成令牌仅用于 HTTP MCP 入口，没有固定到期时间，独立于个人登录、退出和密码变更。账号停用期间无法使用，重新启用后未撤销的令牌仍可生效。权限以令牌范围和平台账号当前权限的交集为准。更换网关公开地址或部署密钥后需重新签发。网关须能读取平台账号库，涉及外部网络时使用 HTTPS。
+
+服务端状态库仅保存令牌摘要和授权信息。签发命令只向权限为 600 的新文件写入一次明文。请保护该文件，不要把令牌放进聊天、提示词、源码或 URL。轮换时先签发新令牌，更新客户端并验证，再撤销旧令牌。依赖旧令牌的定时任务需先用新连接重新启用，撤销后后台任务和待处理导入会在下一次授权核验时停止。删除明文文件不会自动撤销令牌。
 
 ### 单独启动网关
 
@@ -115,21 +131,54 @@ MySQL 模式下，管理员先在配置的平台数据库应用一次建表 SQL�
 | 创建任务 | “给这两份回归脚本建一个串行任务，每周一上午九点执行。” | 先预览用例、环境和触发时间，再建平台任务；要求定时执行时再启用 |
 | 导入 | “将这个 JMX 或 Python 附件转成平台脚本，列出日期、随机数如何转换，以及还缺什么。” | 取得文件 ID、转换清单和草稿版本，可继续补配置并发布 |
 
+### 自然语言创建脚本
+
+> 用户要求创建、生成、编排或复制脚本时，直接调用 `prepare_script`。只追问缺失或有歧义的必要信息，补齐后继续同一份草稿。不要再询问是否保存。返回 `state=published` 时汇报 `cases` 中的正式脚本 ID 和未验证项，无需再调用 `save_script`。用户未要求执行时不要发起业务请求。
+
+HTTP 和 stdio 共用此规则。`create` 和 `copy_case` 默认保存正式脚本，未指定案例类型时默认正案例。`needs_input` 表示仍有阻塞项，按 `questions` 回复后，`revise` 会自动续办。样例不足时保留未验证提示，基准验证失败时等待修正。多份脚本在同一事务中保存。重试时沿用相同的 `request_id` 和原参数。
+
+已有客户端若只需要预览，请在创建或复制时显式传 `draft_only=true`。修订时也可传此参数暂停自动保存。仅预览的草稿、历史草稿、文件导入和已发布脚本的后续编辑仍使用 `save_script` 单独保存。用户已明确要求保存时可直接调用。自动保存沿用当前账号权限，同名冲突会返回草稿 ID 和修订号，保留原脚本。
+
 ### 所属应用、PASO 和环境选择
 
 MCP 的所属应用和 PASO 均指向平台中的 `project`。可以用 `get_script_context(kind="projects")` 查看账号有权访问的应用，返回记录包含应用名称 `project_name`、应用标识 `project_mark` 和主键 `project_id`。建稿、复制、上传和任务预览可用 `paso`、`project_name` 或 `project_id` 三选一。PASO 按字符串输入并保留前导零。名称和标识使用完整匹配。未指定、查无记录或多个应用同时命中时，按 `PROJECT_REQUIRED` 的提示询问用户。选择后沿用原请求键。启动文件转换时传上传会话返回的 `project_id`。
 
+例如用户说“在 CB 下创建脚本”，可直接传 `paso="CB"`，也可先用 `get_script_context(kind="projects", query="CB")` 查询。关键词会在当前账号可见的应用名称和 PASO 中忽略大小写进行匹配，再对结果分页。若有完整匹配，只展示完整匹配项。若只有部分匹配，需请用户确认候选应用。不能只看未筛选的第一页就断定应用不存在。
+
+未指定应用时可调用 `get_script_context(kind="projects", limit=5)`。需要确认时，目录查询返回 `data.question`，建稿、复制、上传和任务预览返回 `PROJECT_REQUIRED` 及 `error.details`。两者均提供 `prompt` 和最多 5 个带编号的 `choices`。相近拼写和无匹配时的可见示例只出现在候选中，不算作搜索命中。当前账号无可见应用时提示核对账号和查询权限。
+
 通过 Dify 或 Coze 接入时，刷新 ScriptRunner 的工具列表。可在智能体提示词中加入以下约定。
 
-> “所属应用”“应用”“PASO”和“appPaso”指同一项。用户说 PASO 时，用 paso 参数查询已有应用，不把标识猜成 ID。缺少应用或环境时列出用户可见的候选并询问，等用户回答再提交。只有一个环境候选也要确认。无法匹配时保留草稿，禁止创建或恢复应用、环境和配置。
+> “所属应用”“应用”“PASO”和“appPaso”指同一项。用户说“在 CB 下”时，用 query 搜索 CB。需要选择应用时，展示 question 或 PROJECT_REQUIRED 中的 prompt，等待用户回复。用户按序号选择时，只用最近一次 choices 中对应 number 的 project_id 继续原操作，移除原有的 paso 和 project_name。不要把序号或数字 PASO 当成应用 ID。没有匹配时允许重新输入，不要断言应用不存在。禁止创建或恢复应用。
+>
+> 建稿时把执行环境放入 env_name，保留用户给出的完整请求地址和原始报文。即使环境目录为空也继续调用 prepare_script。唯一匹配自动复用，多项匹配请用户选择。未指定执行环境时先询问。若 can_create 为 true，询问缺少的名称，列出应用、执行环境、服务地址及 APP 配置名称，得到用户确认后通过 environment_answer 提交创建。遇到权限错误时说明缺少的权限。
 
-MCP 会按所属应用和目标地址筛选可见、启用的 APP 配置。HTTP 区分协议、主机和端口，TCP 需要独立的有效端口。用户已提供的 `env_ref` 也要在库中核验。未提供环境时，按 `ENV_SELECTION_REQUIRED` 选择。没有对应记录时返回 `ENV_REQUIRED`，保留其他步骤，等待核对应用和地址。同一应用、协议和固定地址的步骤合并提问。原生 JMeter 上传预览仍按地址复用唯一可用配置。
+`prepare_script(action="create")` 顶层的 `env_name` 对整份草稿生效，步骤可用自己的 `env_name` 覆盖。请求正文中的同名字段保持原样。MCP 按所属应用、环境名和目标地址筛选可见、启用的 APP 配置。HTTP 区分协议、主机和端口，TCP 需要独立的有效端口。用户提供的 `env_ref` 也要在库中核验。同一应用、执行环境、协议和固定地址的步骤合并提问。原生 JMeter 上传预览仍按地址复用唯一可用配置。
 
-通过 `prepare_script` 单独回复环境问题。每次以返回的草稿修订号为准。可用 `get_script_context(kind="draft")` 获取最新问题。选择时使用候选项里的环境绑定 ID 和配置标识，也可改用 `env_name` 和 `config_name` 这对完整名称。提交时会重新查库。旧版 `confirm_create` 不再接受。
+通过 `prepare_script` 单独回复环境问题。每次以返回的草稿修订号为准。可用 `get_script_context(kind="draft")` 获取最新问题。遇到 `ENV_SELECTION_REQUIRED` 时使用候选项里的环境绑定 ID 和配置标识，也可用 `env_name` 和 `config_name` 这对完整名称。
 
 ```json
 {"action":"revise","request_id":"env-choice-01","draft_id":"<draft_id>","expected_revision":1,
  "environment_answer":{"question_id":"<question_id>","env_id":12,"config_mode":"orders"}}
+```
+
+遇到 `ENV_REQUIRED` 时补全执行环境名或服务地址。遇到 `ENV_CONFIG_NAME_REQUIRED` 时只需询问新 APP 配置名称并确认创建。以下调用会重新查库，已有匹配则复用。确实缺失时通过平台新增 APP 配置权限立即写入环境绑定和配置，同名不同地址不会覆盖。该写入独立于后续正式脚本保存。
+
+```json
+{"action":"revise","request_id":"env-create-01","draft_id":"<draft_id>","expected_revision":1,
+ "environment_answer":{"question_id":"<question_id>","env_name":"UAT2","config_name":"订单服务","confirm_create":true}}
+```
+
+### 提取范围
+
+HTTP 步骤的 `extracts` 默认使用 `scope="SOME"`（提取部分）。提供 JSONPath 或 XPath 时无需再问范围，JSONPath 的 `$` 也保留为表达式。仅在用户明确要求整个返回数据时传 `scope="ALL"`，此时可以省略 `expr`。XPath 沿用平台 XML 提取器的语法，推荐使用相对路径。叶子元素直接返回文本。
+
+```json
+[
+  {"name":"orderId","source":"response_json","expr":"$.data.id"},
+  {"name":"orderName","source":"response_xml","expr":".//order/name"},
+  {"name":"fullBody","source":"response_json","scope":"ALL"}
+]
 ```
 
 ### 报文识别
@@ -157,7 +206,7 @@ MCP 会按所属应用和目标地址筛选可见、启用的 APP 配置。HTTP 
 }
 ```
 
-若已有脚本，`prepare_script` 的 `action=copy_case` 接受 `project_id,case_id,expected_case_version,name,request_id`。Agent 可以据此得到一份可改名、加步骤和补断言的草稿。脚本支持顺序、条件分支、循环和等待。将多个脚本分别保存选 `collection`，需要 A 的输出分别传给 B、C 时选 `chain`。每个消费者都能追溯到生产步骤、提取规则和本轮报告。
+若已有脚本，`prepare_script` 的 `action=copy_case` 接受 `project_id,case_id,expected_case_version,name,request_id`。只复制并改名时直接保存副本。若还需分次编辑，可先用 `draft_only=true` 暂存，完成编辑后直接保存。脚本支持顺序、条件分支、循环和等待。将多个脚本分别保存选 `collection`，需要 A 的输出分别传给 B、C 时选 `chain`。每个消费者都能追溯到生产步骤、提取规则和本轮报告。
 
 ### 从一次真实响应补规则
 
@@ -182,7 +231,7 @@ MCP 会按所属应用和目标地址筛选可见、启用的 APP 配置。HTTP 
 
 用返回的 `proposal_id` 在下一修订提交 `decisions:[{"proposal_id":"…","decision":"accept"}]`。若已明确路径，可传 `field_rules`，包含 `step_key,source,expr` 和 `extract_as`、`targets`、`assertions` 中所需的项。出现 `buyer.id` 与 `order.id` 这类同名字段时，让 Agent 展示完整路径再选。基准验证和新增规则都复用已有响应；若确需试发一个步骤，用 `run_script` 预览并提交 `target={draft_id,revision,step_key}`，将返回的 `capture_id` 挂回草稿。
 
-`verify_script_samples` 的 `purpose=diagnostic` 可检查一份预期会失败的响应，`purpose=baseline` 会登记本次发布依据。基准失败时先改草稿。保存时用最新 `revision` 作为 `expected_revision`，传 `draft_id,review_id,request_id,decision="confirm"`。对准备接受的未验证项逐项传 `acknowledged_issue_ids`。保存回执中的 `case_id` 可直接在脚本管理页查到。
+`verify_script_samples` 的 `purpose=diagnostic` 只做诊断，`purpose=baseline` 会登记本次发布依据。自动保存草稿的最后一个阻塞项解除后，检查返回的 `preview.state` 和 `preview.cases`。需要单独调用 `save_script` 时用最新 `revision` 作为 `expected_revision`，传 `draft_id,review_id,request_id,decision="confirm"`。对准备接受的未验证项逐项传 `acknowledged_issue_ids`。保存回执中的 `case_id` 可直接在脚本管理页查到。
 
 ### 上传 Python 或 JMeter
 
@@ -278,7 +327,7 @@ JMX 的日期优先使用 `GenerateUtils.formats` 中的编号。没有对应编
 | 工具 | 返回内容 |
 |---|---|
 | `get_script_context` | 项目、资产、已保存脚本、任务、能力、草稿及运行上下文 |
-| `prepare_script` | 新建或修订后的预览、建议、待补问题与修订号 |
+| `prepare_script` | 正式脚本 ID、步骤映射和发布回执，或仍需补充的问题及草稿修订号 |
 | `verify_script_samples` | 离线检查、渲染结果、失败及缺失证据 |
 | `save_script` | 发布标识、正式 case 和 step 对照 |
 | `inspect_script_report` | 授权范围内的报告、断言与可引用的响应明细 |

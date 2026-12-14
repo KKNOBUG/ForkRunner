@@ -21,6 +21,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .context import platform_context, service_origin
 from .errors import ToolError
+from .integration_token import TOKEN_PREFIX, integration_grant
 from .oauth import MCP_PATH, OAuthProvider, SCOPES, SECURE_PAGE, digest
 from .server import Grant, grant, make_server
 from .store import user_store
@@ -94,6 +95,26 @@ class ProtectedMCP:
         self.provider = provider
         self.manager = manager
 
+    async def authenticate(self, authorization: str) -> Grant | None:
+        """校验MCP资源的长期集成令牌或OAuth访问令牌。
+
+        :param authorization: 请求中的认证信息
+        :return: 本次请求的委托或空值
+
+        单次调用，仅用于主干解耦，无复用意图
+        """
+        auth = authorization.split()
+        if len(auth) != 2 or auth[0].lower() != "bearer":
+            return None
+        if auth[1].startswith(TOKEN_PREFIX):
+            return await integration_grant(auth[1], self.provider.resource)
+        key = digest(auth[1])
+        row = await self.provider.store.get("oauth_access", key)
+        if not row or row["resource"] != self.provider.resource:
+            return None
+        token = self.provider.cipher.decrypt(row["credential"].encode()).decode()
+        return Grant(token, row["owner"], frozenset(row["scopes"]), row.get("task_key") or key)
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         """验证独立的资源令牌并交给官方SDK。
 
@@ -102,21 +123,14 @@ class ProtectedMCP:
         :param send: 响应通道
         :return: 无
         """
-        auth = Headers(scope=scope).get("authorization", "").split()
-        row = (
-            await self.provider.store.get("oauth_access", digest(auth[1]))
-            if len(auth) == 2 and auth[0].lower() == "bearer"
-            else None
-        )
-        if not row or row["resource"] != self.provider.resource:
+        identity = await self.authenticate(Headers(scope=scope).get("authorization", ""))
+        if identity is None:
             metadata = self.provider.origin + "/.well-known/oauth-protected-resource" + MCP_PATH
             await Response(
                 status_code=401, headers={"WWW-Authenticate": f'Bearer resource_metadata="{metadata}"'}
             )(scope, receive, send)
             return
-        token = self.provider.cipher.decrypt(row["credential"].encode()).decode()
-        grant_key = row.get("task_key") or digest(auth[1])
-        bound = grant.set(Grant(token, row["owner"], frozenset(row["scopes"]), grant_key))
+        bound = grant.set(identity)
         try:
             await self.manager.handle_request(scope, receive, send)
         finally:
@@ -213,7 +227,7 @@ def create_app(*, shared_account: bool = False) -> ASGIApp:
         :param app: 网关应用
         :return: 服务存活期
         """
-        async with gateway_database(), manager.run():
+        async with gateway_database(load_users=True), manager.run():
             yield
 
     return RequestBoundary(Starlette(routes=routes, lifespan=lifespan), origin)

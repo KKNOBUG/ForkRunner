@@ -59,6 +59,10 @@ async def schedule_grant_valid(grant: dict, user_id: int) -> bool:
     """
     if grant.get("kind") == "platform":
         return grant.get("owner") == user_id
+    if grant.get("kind") == "integration" and isinstance(grant.get("key"), str):
+        from .integration_token import integration_allows
+
+        return await integration_allows(grant["key"], user_id, grant.get("scope", ""))
     if grant.get("kind") != "oauth" or not isinstance(grant.get("key"), str):
         return False
     row = await user_store(0).get("task_grant", grant["key"])

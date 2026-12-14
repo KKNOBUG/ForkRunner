@@ -148,6 +148,8 @@ def copy_node(node: dict, old: dict, diagnostics: list[dict], definitions: dict)
         sources = {
             "request json": "request_json",
             "response json": "response_json",
+            "request xml": "request_xml",
+            "response xml": "response_xml",
             "response status": "response_status",
             "response headers": "response_headers",
             "request headers": "request_headers",
@@ -155,8 +157,8 @@ def copy_node(node: dict, old: dict, diagnostics: list[dict], definitions: dict)
         for field, label in (("extract_variables", "extracts"), ("assert_validators", "assertions")):
             rules = []
             for row in node.get(field) or []:
-                source = sources.get(row.get("source"))
-                if not source:
+                source = sources.get((row.get("source") or "").lower())
+                if not source or (field == "assert_validators" and source.endswith("_xml")):
                     raise ToolError(
                         "UNSUPPORTED_COPY", "暂时无法无损复制该提取或断言来源", {"step_id": step_id}
                     )
@@ -164,7 +166,8 @@ def copy_node(node: dict, old: dict, diagnostics: list[dict], definitions: dict)
                 item = {"source": source, "expr": expr}
                 if field == "extract_variables":
                     item["name"] = row["name"]
-                    if row.get("index") is not None:
+                    item["scope"] = (row.get("scope") or "SOME").upper()
+                    if item["scope"] != "ALL" and row.get("index") is not None:
                         item.update(match="index", index=row["index"])
                 else:
                     item.update(
@@ -292,6 +295,7 @@ async def copy_case(ctx: Any, args: dict) -> dict:
                 NewDraft.model_validate(
                     {
                         "request_id": args["request_id"],
+                        "draft_only": args.get("draft_only", False),
                         "employee_no": args.get("employee_no"),
                         "project_id": args["project_id"],
                         "scripts": [spec],
@@ -332,6 +336,7 @@ async def copy_case(ctx: Any, args: dict) -> dict:
         NewDraft.model_validate(
             {
                 "request_id": args["request_id"], "employee_no": args.get("employee_no"),
+                "draft_only": args.get("draft_only", False),
                 "project_id": args["project_id"], "scripts": [spec],
             }
         ),

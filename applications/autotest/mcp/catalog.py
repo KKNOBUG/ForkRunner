@@ -7,7 +7,7 @@ from typing import Annotated, Any, Literal
 from mcp.types import Tool, ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, PositiveInt, TypeAdapter
 
-from .draft_schema import NewDraft, RevisionInput, Save, Verify
+from .draft_schema import DraftOnly, NewDraft, RevisionInput, Save, Verify
 from .imports import GetImport, GetUpload, Open, Start, Upload
 from .operator_identity import OperatorInput
 from .project_selection import ProjectSelection
@@ -39,7 +39,7 @@ class ContextQuery(Arguments, ProjectSelection):
         "chain",
         "run",
     ]
-    query: str | None = None
+    query: str | None = Field(None, description="搜索关键词。kind=projects 时同时匹配应用名称和 PASO，完整匹配优先")
     case_id: PositiveInt | None = None
     case_code: Key | None = None
     case_type: str | None = None
@@ -61,6 +61,7 @@ class ContextQuery(Arguments, ProjectSelection):
 class CopyCase(Arguments, OperatorInput, ProjectSelection):
     action: Literal["copy_case"]
     request_id: Key
+    draft_only: DraftOnly = False
     case_id: PositiveInt
     expected_case_version: int | str
     name: Key
@@ -108,21 +109,32 @@ TOOLS = {
     "get_script_context": (
         ContextQuery,
         "scripts.read",
-        "按所属应用（PASO）查询脚本、原生步骤树、环境、任务、草稿、运行回执或系统函数目录。",
+        "按所属应用（PASO）查询脚本、原生步骤树、环境、任务、草稿、运行回执或系统函数目录。"
+        "按应用建稿时，先用 kind=projects 和 query 搜索名称或 PASO。若返回 question，向用户展示 prompt 并等待选择。"
+        "用户回复序号后，用本轮 choices 对应的 project_id 继续，不得把序号当 ID。",
     ),
     "prepare_script": (
         NewDraft | RevisionInput | CopyCase,
         "scripts.write",
         "创建或复制时若返回EMPLOYEE_NO_REQUIRED，先询问用户工号并用原请求键补传employee_no。"
-        "创建或修订接口脚本草稿。按执行顺序提供步骤，可附已发送响应，查看提取、断言和下游传值建议。"
-        "所属应用（PASO）和环境仅使用已有记录，支持project_id、project_name或paso。未指定先反问用户，单独用environment_answer提交question_id及选中的env_id、config_mode。",
+        "自然语言创建、生成或复制脚本默认直接保存为正式脚本，补齐信息后自动保存，无需再问是否保存。"
+        "返回 published 时直接报告 cases 中的正式 ID，不再调用 save_script。仅用户要求暂不保存时传 draft_only=true。"
+        "按执行顺序提供步骤，可附已发送响应。未指定案例类型时默认正案例。"
+        "提取变量用 extracts。未指定范围或给出 JSONPath、XPath 时默认 scope=SOME，"
+        "来源分别用 response_json、response_xml。仅明确要求整个返回数据时传 scope=ALL，可省略 expr。"
+        "应用只能选已有记录。创建时把执行环境名传给 env_name，保留完整请求 URL。查不到环境也要先建稿。"
+        "已有匹配配置自动绑定。缺少配置时询问用户配置名称，确认后用 revise 单独提交 environment_answer，"
+        "包含 question_id、env_name、config_name、confirm_create=true。",
     ),
     "verify_script_samples": (
         Verify,
         "scripts.write",
-        "按样例离线验证草稿。baseline 登记发布基准，diagnostic 只返回本次检查。",
+        "按样例离线验证草稿。baseline 登记发布基准，自动保存模式下解除最后一个阻塞项时直接保存并返回 preview.cases。diagnostic 只返回本次检查。",
     ),
-    "save_script": (Save, "scripts.write", "按已审阅的修订号和review_id新建平台脚本，按预览补齐脚本标签和公共接口。"),
+    "save_script": (
+        Save, "scripts.write",
+        "保存尚未发布的草稿或导入结果。用户已要求创建正式脚本时直接保存，不重复询问。已返回 published 或正式 ID 时无需再次调用。",
+    ),
     "inspect_script_report": (ReportQuery, "reports.read", "查询授权报告及本次运行的失败原因和可引用响应。"),
     "run_script": (
         RunPreview | Submit,
@@ -169,6 +181,24 @@ def tool_scope(name: str, args: dict[str, Any]) -> str:
     return TOOLS[name][1]
 
 
+def prepare_script_schema(schema: dict) -> None:
+    """向仅识别顶层参数的客户端展示脚本编排各操作的输入字段。
+
+    :param schema: 保留原始联合校验规则的工具协议
+    :return: 无
+    """
+    # Dify 只读取顶层 properties，保留 anyOf 让原有客户端继续按操作校验。
+    branches = [schema["$defs"][branch["$ref"].split("/")[-1]] for branch in schema["anyOf"]]
+    properties = {key: value for branch in branches for key, value in branch["properties"].items()}
+    properties["action"] = {
+        "type": "string", "enum": [branch["properties"]["action"]["const"] for branch in branches],
+        "description": "create 建稿，revise 修改或回复问题，copy_case 复制",
+    }
+    properties["environment_answer"] = {**properties["environment_answer"], "type": ["object", "null"]}
+    schema["properties"] = properties
+    schema["required"] = sorted(set.intersection(*(set(branch["required"]) for branch in branches)))
+
+
 def catalog(names: frozenset[str]) -> list[Tool]:
     """按所选门面生成输入输出协议。
 
@@ -181,6 +211,8 @@ def catalog(names: frozenset[str]) -> list[Tool]:
             continue
         schema = ADAPTERS[name].json_schema()
         schema["type"] = "object"
+        if name == "prepare_script":
+            prepare_script_schema(schema)
         annotations = ToolAnnotations(
             readOnlyHint=scope.endswith(".read"),
             openWorldHint=name

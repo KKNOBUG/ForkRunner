@@ -6,8 +6,13 @@ from typing import Any
 from .errors import ToolError
 from .draft_rules import redact, value_type
 from .operation_policy import STATIC_PATH
+from .project_selection import matching_projects, project_question
 
 BASE = "/yk/autotest/"
+ENVIRONMENT_HINT = (
+    "未查到匹配配置也可继续建稿。调用 prepare_script 传 env_name 和完整请求地址，"
+    "由草稿匹配配置。若需要新增，询问用户配置名称并确认后提交 environment_answer。"
+)
 # 按原生目录指定过滤字段与允许向模型展示的元数据。
 CATALOGS = {
     "projects": (
@@ -144,7 +149,10 @@ def tree_summary(tree: list, parent: int | None = None) -> list:
         row["assertions"] = [
             pick(r, ("name", "source", "expr", "operation")) for r in node.get("assert_validators") or []
         ]
-        row["extracts"] = [pick(r, ("name", "source", "expr")) for r in node.get("extract_variables") or []]
+        row["extracts"] = [
+            {**pick(r, ("name", "source", "expr")), "scope": r.get("scope") or "SOME"}
+            for r in node.get("extract_variables") or []
+        ]
         if parent is None or row["step_id"] == parent or parent_id == parent:
             result.append(row)
         if node.get("quote_case_id"):
@@ -173,11 +181,12 @@ async def list_native(kind: str, args: dict, ctx: Any) -> dict:
     offset = (page - 1) * size
     start, skip = divmod(offset, native_size)
     data = {"page_size": native_size, "order": ["id"]}
-    if args.get("query"):
-        data[name] = args["query"]
     if args.get("project_id"):
         await ctx.check_project(args["project_id"])
         data[project_filter] = args["project_id"]
+    project_query = (args.get("query") or "").strip() if kind == "projects" else ""
+    if kind != "projects" and args.get("query"):
+        data[name] = args["query"]
     if kind in {"cases", "assets"}:
         data.update({k: args[k] for k in ("case_code", "case_attr") if args.get(k)})
         if args.get("tag_ids"):
@@ -187,14 +196,33 @@ async def list_native(kind: str, args: dict, ctx: Any) -> dict:
             if kind == "assets"
             else ([args["case_type"]] if args.get("case_type") else ["用户脚本", "公共脚本"])
         )
-    rows = await ctx.api("POST", BASE + path, json={**data, "page": start + 1})
-    if skip + size > native_size and len(rows) == native_size:
-        rows += await ctx.api("POST", BASE + path, json={**data, "page": start + 2})
+    if project_query:
+        matches, reason = await matching_projects(ctx, project_query, args.get("project_id"))
+        # 拼写建议和示例不能伪装成搜索命中，避免智能体把第一项当成用户选择。
+        if reason in {"not_found", "similar", "no_visible"}:
+            empty = {"kind": kind, "items": [], "next_cursor": None}
+            if page == 1:
+                empty["question"] = project_question(matches, reason)
+            return empty
+        rows = matches[offset : offset + size]
+        has_more = offset + size < len(matches)
+    else:
+        rows = await ctx.api("POST", BASE + path, json={**data, "page": start + 1})
+        if skip + size > native_size and len(rows) == native_size:
+            rows += await ctx.api("POST", BASE + path, json={**data, "page": start + 2})
+        rows = rows[skip : skip + size]
+        has_more = len(rows) == size
+        reason = "missing" if rows else "no_visible"
     visible = []
-    for row in rows[skip : skip + size]:
+    for row in rows:
         record = pick(row, fields)
         visible.append({**record, "id": row.get(fields[0]), "label": row.get(name)})
-    return {"kind": kind, "items": visible, "next_cursor": str(page + 1) if len(visible) == size else None}
+    result = {"kind": kind, "items": visible, "next_cursor": str(page + 1) if has_more else None}
+    if kind == "environments" and not visible and page == 1:
+        result["hint"] = ENVIRONMENT_HINT
+    if kind == "projects" and not args.get("project_id") and reason != "exact" and (rows or page == 1):
+        result["question"] = project_question(rows, reason)
+    return result
 
 
 async def context_query(args: dict, ctx: Any) -> dict:
@@ -271,7 +299,10 @@ async def context_query(args: dict, ctx: Any) -> dict:
                 **({"env_id": args["env_id"]} if args.get("env_id") else {}),
             },
         )
-        return {"kind": kind, **page_items([pick(r, ("config_name", "config_mode")) for r in rows], args)}
+        result = {"kind": kind, **page_items([pick(r, ("config_name", "config_mode")) for r in rows], args)}
+        if not rows:
+            result["hint"] = ENVIRONMENT_HINT
+        return result
     if kind == "run":
         return {"kind": kind, **await refresh_run(ctx, args["run_id"])}
     if kind == "capabilities" and args.get("family") == "functions":

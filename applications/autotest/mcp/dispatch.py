@@ -11,7 +11,7 @@ from pydantic import ValidationError
 
 from .catalog import ADAPTERS, IMPORT_NAMES
 from .context import PlatformContext, recheck_access
-from .draft_rules import redact
+from .draft_rules import digest, redact
 from .errors import ToolError
 from .project_selection import ProjectSelection, select_project
 
@@ -34,6 +34,49 @@ async def _invoke(name: str, args: dict, ctx: PlatformContext) -> dict:
 
 
 async def dispatch(name: str, arguments: dict[str, Any], ctx: PlatformContext) -> dict:
+    """执行工具并在自然语言脚本补齐信息后直接保存正式版本。
+
+    :param name: 工具名称
+    :param arguments: 客户端参数
+    :param ctx: 当前授权上下文
+    :return: 工具结果或带正式脚本标识的发布结果
+    :raises ToolError: 工具调用或正式保存失败
+    """
+    result = await _dispatch_with_receipt(name, arguments, ctx)
+    if name == "prepare_script":
+        return await _save_ready_script(ctx, result)
+    if name == "verify_script_samples" and "preview" in result:
+        result["preview"] = await _save_ready_script(ctx, result["preview"])
+    return result
+
+
+async def _save_ready_script(ctx: PlatformContext, preview: dict) -> dict:
+    """按草稿当前修订自动发布并保留原有诊断与步骤预览。
+
+    :param ctx: 当前授权上下文
+    :param preview: 新建或补充信息后的工具预览
+    :return: 待补信息的预览或带正式脚本回执的结果
+    :raises ToolError: 平台拒绝发布或发布状态待核实
+    """
+    if not preview.get("auto_save") or preview["state"] != "ready_for_review":
+        return preview
+    # 建稿和发布分开登记回执，连接中断后可沿用原修订恢复发布，不重复创建草稿。
+    draft_id, revision, review_id = preview["draft_id"], preview["revision"], preview["review_id"]
+    save = {
+        "request_id": "auto_" + digest([draft_id, revision, review_id]),
+        "draft_id": draft_id, "expected_revision": revision, "review_id": review_id,
+        "decision": "confirm",
+        "acknowledged_issue_ids": [item["issue_id"] for item in preview["issues"] if item["requires_ack"]],
+    }
+    try:
+        receipt = await _dispatch_with_receipt("save_script", save, ctx)
+    except ToolError as exc:
+        details = exc.details if isinstance(exc.details, dict) else {"issues": exc.details}
+        raise ToolError(exc.code, exc.message, {**details, "draft_id": draft_id, "revision": revision}) from exc
+    return {**preview, **receipt, "state": "published", "issues": preview["issues"]}
+
+
+async def _dispatch_with_receipt(name: str, arguments: dict[str, Any], ctx: PlatformContext) -> dict:
     """按用户和请求键执行工具并登记结果。
 
     :param name: 已公开的工具名

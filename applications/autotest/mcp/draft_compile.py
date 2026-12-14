@@ -255,8 +255,16 @@ def native_rules(step: dict) -> dict:
     """
     extracts = []
     for rule in step.get("extracts", []):
-        expr = rule["expr"] + (f"[{rule['index']}]" if rule.get("match") == "index" else "")
-        extracts.append({"name": rule["name"], "source": rule["source"].replace("_", " "), "expr": expr})
+        item = {
+            "name": rule["name"], "source": rule["source"].replace("_", " "),
+            "scope": rule.get("scope", "SOME"), "expr": rule["expr"],
+        }
+        if rule.get("match") == "index" and item["scope"] == "SOME":
+            if rule["source"].endswith("_xml"):
+                item["index"] = rule["index"]
+            else:
+                item["expr"] += f"[{rule['index']}]"
+        extracts.append(item)
     assertions = [
         {
             "name": a["assertion_key"],
@@ -361,6 +369,8 @@ def compile_step(step: dict, assets: dict[int, dict], numbers: dict[str, int]) -
             request_config_mode=step["env_ref"]["config_mode"],
             **{field: value for field, value in step["tcp"].items() if field in TCP_NATIVE_FIELDS},
         )
+        for rule in node.get("extract_variables", []):
+            rule.setdefault("scope", "SOME")
     elif kind == "wait":
         node["wait"] = step["seconds"]
     elif kind == "loop":

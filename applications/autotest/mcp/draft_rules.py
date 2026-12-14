@@ -7,6 +7,7 @@ import math
 import re
 from collections.abc import Iterator
 from typing import Any
+from xml.etree import ElementTree
 
 from common.generate_utils import GENERATE, MAX_RANDOM_STRING_LENGTH
 
@@ -122,8 +123,21 @@ def read_rule(sample: dict, rule: dict) -> Any:
     message = sample.get(side)
     if not isinstance(message, dict):
         return MISSING
+    if representation == "xml":
+        from applications.autotest.services.autotest_runtime.exchange.extractors import Extractors
+
+        try:
+            return Extractors.extract_from_source(
+                source=rule["source"].replace("_", " "), expr=rule["expr"], range_type=rule.get("scope", "SOME"),
+                index=rule.get("index") if rule.get("match") == "index" else None,
+                **{f"{side}_text": message.get("body")},
+            )
+        except ValueError:
+            return MISSING
     field = {"json": "body", "headers": "headers", "status": "status"}[representation]
     value = message.get(field, MISSING)
+    if rule.get("scope") == "ALL":
+        return value
     parts = source_path(rule["expr"])
     if rule.get("match") == "index":
         if type(rule.get("index")) is not int:
@@ -340,10 +354,20 @@ def check_rule(rule: dict, key: str) -> list[dict]:
     :param key: 步骤键
     :return: 阻塞问题列表
     """
-    try:
-        source_path(rule["expr"])
-    except ValueError:
-        return [issue("UNSUPPORTED_PATH", "提取路径需要确定的属性名与非负下标", key)]
+    if rule.get("scope") == "ALL":
+        return []
+    if rule["source"].endswith("_xml"):
+        # 属性由原生XPathUtils单独读取，仅校验其父元素路径。
+        parent = rule["expr"].rsplit("/@", 1)[0]
+        try:
+            ElementTree.Element("root").findall("." if parent.startswith("@") else parent)
+        except (SyntaxError, TypeError, KeyError):
+            return [issue("UNSUPPORTED_PATH", "请提供平台支持的 XPath 元素或属性路径", key)]
+    else:
+        try:
+            source_path(rule["expr"])
+        except ValueError:
+            return [issue("UNSUPPORTED_PATH", "提取路径需要确定的属性名与非负下标", key)]
     if rule.get("match") == "index" and rule.get("index") is None:
         return [issue("MISSING_INDEX", "请选择提取下标", key)]
     if rule["source"] == "response_status" and rule["expr"] != "$":

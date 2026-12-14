@@ -114,7 +114,7 @@ class ImportContext:
 
 
 async def worker_context(owner: int, actor: dict, store: Any, project_id: int) -> ImportContext:
-    """按原账号状态、OAuth授权、平台角色和应用范围核验后台操作。
+    """按原账号状态、工具授权、平台角色和应用范围核验后台操作。
 
     :param owner: 消息中的用户标识
     :param actor: 入队时从平台身份取出的受托信息
@@ -122,13 +122,20 @@ async def worker_context(owner: int, actor: dict, store: Any, project_id: int) -
     :param project_id: 任务项目
     :return: 受限的草稿上下文
     """
-    if actor.get("owner") != owner or actor.get("kind") not in {"platform", "oauth"}:
+    if actor.get("owner") != owner or actor.get("kind") not in {"platform", "oauth", "integration"}:
         raise ToolError("FORBIDDEN", "导入失败, 原用户委托无效")
     if actor["kind"] == "oauth":
         grant = await user_store(0).get("oauth_access", actor["grant_key"])
         if not grant or grant["owner"] != owner or "imports.write" not in grant["scopes"]:
             raise ToolError("FORBIDDEN", "导入失败, 原用户的导入委托已失效")
-    user = await User.filter(id=owner, token_version=actor["token_version"], state__not=1).first()
+    if actor["kind"] == "integration":
+        from .integration_token import integration_allows
+
+        if not await integration_allows(actor["grant_key"], owner, "imports.write"):
+            raise ToolError("FORBIDDEN", "导入失败, 原用户的导入委托已失效")
+        user = await User.filter(id=owner, state=0).first()
+    else:
+        user = await User.filter(id=owner, token_version=actor["token_version"], state__not=1).first()
     if user is None:
         raise ToolError("FORBIDDEN", "导入失败, 原用户或授权版本已失效")
     ctx = ImportContext(user, store)

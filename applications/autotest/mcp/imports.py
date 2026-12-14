@@ -375,7 +375,7 @@ async def complete_source(ctx: Any, key: str, fingerprint: str, source: dict) ->
                 if unbound:
                     result.record(
                         {}, "changed", "JMX_ENV_SKIPPED",
-                        "已保留请求，发布前请从已有环境中选择配置", unbound,
+                        "已保留请求，发布前请选择可用配置或确认新增配置", unbound,
                     )
                     data["summary"]["by_category"]["changed"] += 1
             for question in questions:

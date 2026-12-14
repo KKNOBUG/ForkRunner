@@ -132,7 +132,7 @@ def materialize(script: dict) -> None:
         elif when == "step_enter":
             producer = steps[first]
             producer.setdefault("_defined", []).append({"key": local, "value": numeric_call})
-            producer.setdefault("_exports", []).append({"name": name, "source": "变量池", "expr": "$." + local})
+            producer.setdefault("_exports", []).append({"name": name, "source": "变量池", "scope": "SOME", "expr": "$." + local})
         for dest in value["targets"]:
             key = local if when == "step_enter" and first == dest["step_key"] else name
             parent, field = target_slot(steps[dest["step_key"]]["request"], dest)

@@ -108,22 +108,27 @@ async def purge_expired() -> None:
 
 
 @asynccontextmanager
-async def gateway_database() -> AsyncIterator[None]:
+async def gateway_database(*, load_users: bool = False) -> AsyncIterator[None]:
     """为独立网关的生命周期连接共享平台状态库。
 
+    :param load_users: 是否接入平台用户模型核验集成令牌
     :return: 服务存活期
     """
     from configure import PROJECT_CONFIG
 
-    if PROJECT_CONFIG.MCP_STORE_BACKEND != "mysql":
+    mysql = PROJECT_CONFIG.MCP_STORE_BACKEND == "mysql"
+    # 嵌入平台时复用现有模型和连接，独立网关只初始化ORM，不运行迁移。
+    if (not mysql and not load_users) or (load_users and "models" in Tortoise.apps):
         yield
         return
-    await Tortoise.init(config={"connections": PROJECT_CONFIG.DATABASE_CONNECTIONS, "apps": {}})
-    cleanup = asyncio.create_task(purge_expired())
+    apps = {"models": {"models": PROJECT_CONFIG.APPLICATIONS_MODELS}} if load_users else {}
+    await Tortoise.init(config={"connections": PROJECT_CONFIG.DATABASE_CONNECTIONS, "apps": apps})
+    cleanup = asyncio.create_task(purge_expired()) if mysql else None
     try:
         yield
     finally:
-        cleanup.cancel()
-        with suppress(asyncio.CancelledError):
-            await cleanup
+        if cleanup is not None:
+            cleanup.cancel()
+            with suppress(asyncio.CancelledError):
+                await cleanup
         await Tortoise.close_connections()
