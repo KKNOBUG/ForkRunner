@@ -705,6 +705,8 @@ async def devops_publish_start(
         deploy_envs = [str(env).strip() for env in raw_envs if str(env).strip()]
         if not deploy_envs:
             return ParameterResponse(message="参数[deployEnv]不允许为空")
+        # 环境名大小写归一
+        deploy_envs = list(dict.fromkeys(name.upper() for name in deploy_envs))
         projects = await AutoTestProjectModel.filter(project_mark=app_paso, state__not=1)
         if not projects:
             return ParameterResponse(message=f"应用标识[{app_paso}]不存在")
