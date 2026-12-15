@@ -39,7 +39,7 @@ from .program_env_enum import TestCasePriorityEnum
 from .resource_enum import ResourceDomain, ResourceTag
 from .role_enum import BuiltinRoleCode
 from .testcase_priority_enum import TestCasePriorityEnum
-from .user_type_enum import ThirdPartyTokenExpirePolicy, UserType
+from .user_type_enum import WhiteListTokenExpirePolicy, UserType
 
 __all__ = (
     Code,
@@ -72,7 +72,7 @@ __all__ = (
     FileSizeEum,
     HTTPMethod,
     TestCasePriorityEnum,
-    ThirdPartyTokenExpirePolicy,
+    WhiteListTokenExpirePolicy,
     UserType,
     AutoTestDataBaseType,
     AutoTestConfigNodeType,
