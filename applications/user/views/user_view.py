@@ -45,8 +45,8 @@ from core.responses import (
     DataBaseStorageResponse,
     UnauthorizedResponse,
 )
-from enums import BuiltinRoleCode
-from services import CTX_USER_ID, AuthControl, create_access_token
+from enums import BuiltinRoleCode, UserType
+from services import CTX_USER_ID, DependAuth, create_access_token
 from services.dependency import load_request_roles
 
 # 公开端点：登录与幂等登出不要求令牌（登出由中间件执行可选认证）
@@ -466,6 +466,8 @@ async def logout(
     current_user: Optional[User] = getattr(request.state, "current_user", None)
     if current_user is None:
         return SuccessResponse(message="登录已过期，请重新登录", data={}, total=0)
+    if UserType.is_third_party(current_user.user_type):
+        return ForbiddenResponse(message="第三方系统账号不支持该操作")
     try:
         instance = await user_crud.logout(user_id=int(current_user.id))
         data = await instance.to_dict(
@@ -682,7 +684,7 @@ async def upload_avatar(
 @user_self.post("/get_userinfo", summary="查询当前用户信息", description="查询当前登录用户的基本信息")
 async def get_user_info(
         request: Request,
-        current_user: User = Depends(AuthControl.is_authed),
+        current_user: User = DependAuth,
 ):
     """
     查询当前登录用户信息。
@@ -711,7 +713,7 @@ async def get_user_info(
 @user_self.post("/menu/list", summary="查询当前用户菜单", description="查询当前登录用户的菜单信息")
 async def get_user_menu(
         request: Request,
-        current_user: User = Depends(AuthControl.is_authed),
+        current_user: User = DependAuth,
         menu_crud: MenuCrud = Depends(get_menu_crud),
 ):
     """
@@ -742,7 +744,7 @@ async def get_user_menu(
 @user_self.post("/get_user_routers", summary="查询当前用户路由", description="查询当前登录用户的路由权限")
 async def get_user_routers(
         request: Request,
-        current_user: User = Depends(AuthControl.is_authed),
+        current_user: User = DependAuth,
         router_crud: RouterCrud = Depends(get_router_crud),
 ):
     """

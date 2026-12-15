@@ -34,7 +34,6 @@ from core.middlewares.app_middleware import logging_middleware
 from core.middlewares.auth_middleware import auth_middleware
 from core.middlewares.request_context_middleware import request_context_middleware
 from enums import ResourceTag
-from services import DependAuth, DependPermission
 
 
 def _migration_app_dir() -> str:
@@ -251,13 +250,14 @@ def register_routers(app: FastAPI) -> None:
     from applications.base.views import router_secure, menu_secure, role_secure, audit_secure, file_secure
     from applications.base.views.security_view import security_self
     from applications.department.views.department_view import dept
+    from applications.user.views.accept_user_view import accept_user_secure
     from applications.user.views.user_view import user_public, user_self, user_secure
     from applications.toolbox.views import toolbox
     from applications.autotest.views import autotest, autotest_public
     from applications.data_generation.views import data_generation
+    from services import DependAuth, DependLoginUser, DependPermission, DependSuperUser
 
     # 挂在路由蓝图
-    # tags 采用「一级目录:二级模块」，与侧边栏菜单对齐，便于角色权限按模块制定规则
     app.include_router(router=router_secure, prefix="/yk/base", tags=[ResourceTag.ROUTER.desc], dependencies=[DependPermission])
     app.include_router(router=menu_secure, prefix="/yk/base", tags=[ResourceTag.MENU.desc], dependencies=[DependPermission])
     app.include_router(router=role_secure, prefix="/yk/base", tags=[ResourceTag.ROLE.desc], dependencies=[DependPermission])
@@ -265,8 +265,9 @@ def register_routers(app: FastAPI) -> None:
     app.include_router(router=file_secure, prefix="/yk/base", tags=[ResourceTag.FILE.desc], dependencies=[DependPermission])
     app.include_router(router=security_self, prefix="/yk/base/security", tags=[ResourceTag.SECURITY.desc], dependencies=[DependAuth])
     app.include_router(router=user_public, prefix="/yk/user", tags=["系统管理:用户"])
-    app.include_router(router=user_self, prefix="/yk/user", tags=["系统管理:用户"], dependencies=[DependAuth])
+    app.include_router(router=user_self, prefix="/user", tags=["系统管理:用户"], dependencies=[DependAuth, DependLoginUser])
     app.include_router(router=user_secure, prefix="/yk/user", tags=["系统管理:用户"], dependencies=[DependPermission])
+    app.include_router(router=accept_user_secure, prefix="/user", tags=["系统管理:用户"], dependencies=[DependPermission, DependSuperUser])
     app.include_router(router=dept, prefix="/yk/dept", tags=[ResourceTag.DEPT.desc], dependencies=[DependPermission])
     app.include_router(router=toolbox, prefix="/yk/toolbox", tags=["便捷工具:工具箱"], dependencies=[DependPermission])
     app.include_router(router=autotest, prefix="/yk/autotest", dependencies=[DependPermission])
