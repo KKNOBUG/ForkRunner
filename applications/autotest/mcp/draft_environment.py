@@ -217,8 +217,13 @@ async def resolve_environments(ctx: Any, draft: dict) -> None:
                  env_name.upper() if env_name else None, "" if target else step["step_key"])
         groups[group].append(step)
     if not groups:
+        draft.pop("jmeter_environments", None)
         return
     configs = await visible_configs(ctx, {key[0] for key in groups})
+    if "jmeter_environments" in draft or any(src.get("jmeter_targets") for src in draft.get("import_sources", {}).values()):
+        from .jmeter_environment import plan_jmeter_environments
+
+        plan_jmeter_environments(draft, groups, configs)
     for (project, protocol, target, env_id, mode, env_name, _), steps in groups.items():
         choices = available_configs(configs[project], protocol, target, env_name)
         matches = choices if env_name and not env_id else [
@@ -291,6 +296,8 @@ async def answer_environment(ctx: Any, draft: dict, answer: EnvironmentNames | E
     question = next((q for q in questions if q["issue_id"] == answer.question_id), None)
     if not question:
         raise ToolError("INVALID_ARGUMENT", "匹配失败, 请核对当前修订的环境问题")
+    if question["code"] == "ENV_JMETER_CONFLICT":
+        raise ToolError("INVALID_ARGUMENT", "匹配失败, 请先核对应用和地址，再用jmeter_environment修订环境计划")
     project, target = question["project_id"], question["origin"]
     protocol = question.get("protocol", "http")
     env_name = question.get("env_name")

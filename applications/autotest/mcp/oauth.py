@@ -209,6 +209,8 @@ class OAuthProvider:
                 # 兼容旧客户端提交的短期令牌，不将其升级为长期委托。
                 token = str(form["token"])
                 async with platform_context(token) as ctx:
+                    if ctx.delegated["kind"] == "whitelist":
+                        return HTMLResponse("白名单令牌请直接通过 Bearer 请求头使用", 401, headers=SECURE_PAGE)
                     identity = {"owner": ctx.user_id, "credential": self.cipher.encrypt(token.encode()).decode()}
             else:
                 owner, subject = await login_identity(

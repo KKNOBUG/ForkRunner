@@ -23,6 +23,7 @@ QUERY_METHODS = {"GET", "DELETE", "OPTIONS"}
 MANAGED_HEADERS = {"content-length", "transfer-encoding"}
 AUTH_HEADERS = {"authorization", "proxy-authorization", "cookie", "x-api-key", "x-auth-token"}
 MAX_URL_LENGTH = 2048
+_TARGET_FIELDS = ("HTTPSampler.protocol", "HTTPSampler.domain", "HTTPSampler.port")
 
 
 def _property(node: etree._Element, name: str, default: str = "") -> str:
@@ -69,6 +70,21 @@ def _expand_url_part(source: str, variables: dict[str, str]) -> str | None:
     return result + source[start:]
 
 
+def _valid_authority(authority: str | None) -> bool:
+    """判断环境变量展开后是否只包含固定主机和可选端口。
+
+    :param authority: 主机及端口文本
+    :return: 是否可用于确定请求目标
+    """
+    if not authority or authority.endswith(":") or not re.fullmatch(r"[a-zA-Z0-9._:\[\]-]+", authority):
+        return False
+    try:
+        address = urlsplit("//" + authority)
+        return bool(address.hostname) and address.port != 0
+    except ValueError:
+        return False
+
+
 def _http_url(settings: dict[str, str], variables: dict[str, str], issues: list[Issue],
               config_mode: str | None, function_variable_chars: dict[str, str]) -> tuple[str, bool]:
     """用可确定的静态变量合成请求地址。
@@ -95,12 +111,23 @@ def _http_url(settings: dict[str, str], variables: dict[str, str], issues: list[
     full_path = re.match(r"^[a-z][a-z\d+.-]*://", path or "", re.I) is not None
     parts = [path]
     host = settings.get("HTTPSampler.domain", "")
+    missing_target = False
     if not full_path and path is not None:
         parts = ["" if path.startswith("/") else "/", path]
         if host:
             port = _expand_url_part(settings.get("HTTPSampler.port", ""), variables)
-            parts = [_expand_url_part(settings.get("HTTPSampler.protocol", "http"), variables), "://",
-                     _expand_url_part(host, variables), *([":", port] if port != "" and port != "0" else []), *parts]
+            protocol = _expand_url_part(settings.get("HTTPSampler.protocol", "http"), variables)
+            domain = _expand_url_part(host, variables)
+            authority = domain if port in ("", "0") else f"{domain}:{port}"
+            # 主机或端口不可确定时仅留空环境，保留路径及其查询串供后续绑定。
+            variable_target = any(VARIABLE_REFERENCE.search(settings.get(key, "")) for key in _TARGET_FIELDS)
+            if (not config_mode and variable_target
+                    and (not protocol or protocol.lower() not in {"http", "https"} or not domain
+                         or not _valid_authority(authority))):
+                issues.append(("HTTP_TARGET_REQUIRED", "HTTP环境变量无法确定，请为保留的请求路径选择执行配置。", False))
+                missing_target = True
+            else:
+                parts = [protocol, "://", domain, *([":", port] if port != "" and port != "0" else []), *parts]
     if None in parts or sum(len(part) for part in parts) > MAX_URL_LENGTH:
         issues.append(("HTTP_URL_TOO_LONG", "原地址超过平台长度限制，请重新配置请求地址。", True))
         return "", full_path
@@ -110,7 +137,7 @@ def _http_url(settings: dict[str, str], variables: dict[str, str], issues: list[
     elif not full_path and not host:
         if not config_mode:
             issues.append(("RELATIVE_URL", "相对地址缺少目标应用执行配置，请配置后启用。", True))
-    else:
+    elif not missing_target:
         try:
             parsed = urlsplit(url)
             valid = (parsed.scheme in {"http", "https"} and bool(parsed.hostname)
@@ -122,11 +149,14 @@ def _http_url(settings: dict[str, str], variables: dict[str, str], issues: list[
     return url, full_path
 
 
-def _headers(scope: list[etree._Element], issues: list[Issue]) -> list[dict[str, str]]:
+def _headers(scope: list[etree._Element], issues: list[Issue], variables: dict[str, str],
+             available: set[str]) -> list[dict[str, str]]:
     """按作用域合并请求头并标记平台无法发送的请求头。
 
     :param scope: 请求生效的配置
     :param issues: 转换诊断
+    :param variables: 当前可用于地址展开的静态变量
+    :param available: 包含上游提取结果的可用变量名
     :return: 平台请求头列表
     """
     headers = {}
@@ -149,6 +179,14 @@ def _headers(scope: list[etree._Element], issues: list[Issue]) -> list[dict[str,
                 issues.append(("HTTP_HEADER_VALUE", "请求头值含换行，请核对后启用。", True))
             local_names.add(key)
             headers[key] = {"key": name, "value": value, "desc": ""}
+    # 环境变量缺失时由客户端按最终目标生成Host，避免阻断无关的响应提取和下游请求。
+    if "host" in headers:
+        host = headers["host"]["value"]
+        names = set(VARIABLE_REFERENCE.findall(host))
+        static_host = names and names <= variables.keys()
+        if names - available or (static_host and not _valid_authority(_expand_url_part(host, variables))):
+            del headers["host"]
+            issues.append(("HTTP_HOST_FROM_ENV", "Host请求头的环境变量无法确定，已改由客户端按目标地址生成。", False))
     return list(headers.values())
 
 
@@ -262,6 +300,15 @@ def _response_rules(scope: list[etree._Element], step: dict[str, Any], issues: l
         elif tag == "JSONPathAssertion":
             path = _property(component, "JSON_PATH")
             expected = _property(component, "EXPECTED_VALUE")
+            if (_property(component, "JSONVALIDATION") == "false"
+                    and _property(component, "Sample.scope", "parent") in {"", "parent"}
+                    and all(_property(component, flag, "false") == "false" for flag in ("EXPECT_NULL", "INVERT"))
+                    and len(path) <= 512 and re.fullmatch(r"\$(?:\.[A-Za-z_][A-Za-z0-9_]*|\[\d+\])+", path)):
+                # 路径未命中时原生提取会失败，命中后空集合不排除任何值，包括空串和null。
+                step.setdefault("assert_validators", []).append(dict(
+                    name=component.get("testname", "JSON断言")[:256] or "JSON断言",
+                    source="Response Json", expr=path, operation="不属于集合", except_value="[]"))
+                continue
             # JMeter非正则模式读取JSON期望值，原生等于会归一化数字和布尔值，只映射普通文本。
             if expected.startswith('"'):
                 try:
@@ -394,10 +441,12 @@ def convert_http(node: etree._Element, scope: list[etree._Element], variables: d
     elements = [*defaults, node]
     settings = _settings(elements)
     url, full_path = _http_url(settings, variables, issues, config_mode, function_variable_chars)
+    names = available_names | variables.keys()
     step: dict[str, Any] = dict(step_type=AutoTestStepType.HTTP.value,
                                 step_name=node.get("testname", "")[:255] or "HTTP请求",
                                 request_project_id=project_id, request_url=url, request_config_mode=config_mode,
-                                request_args_type=AutoTestReqArgsType.NONE.value, request_header=_headers(scope, issues))
+                                request_args_type=AutoTestReqArgsType.NONE.value,
+                                request_header=_headers(scope, issues, variables, names))
     method = settings.get("HTTPSampler.method", "GET").upper()
     if method in HTTPMethod:
         step["request_method"] = method
@@ -405,7 +454,6 @@ def convert_http(node: etree._Element, scope: list[etree._Element], variables: d
         issues.append(("HTTP_METHOD", "原请求方法暂不支持，请选择请求方法后启用。", True))
     _request_arguments(step, elements, settings, full_path, issues)
     _sampler_options(elements, settings, issues)
-    names = available_names | variables.keys()
     if "request_text" in step:
         convert_request_body(step, step.pop("request_text"), names, issues)
     for field in ("request_header", "request_params", "request_form_urlencoded"):

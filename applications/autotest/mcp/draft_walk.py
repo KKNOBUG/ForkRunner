@@ -17,8 +17,12 @@ def condition_value(value: Any, variables: dict) -> Any:
     """
     if not isinstance(value, str) or "$" + "{" not in value:
         return value
-    match = VARIABLE.fullmatch(value)
-    return variables.get(match[1], MISSING) if match else MISSING
+    # JMeter字符串比较在两侧添加等号，避免原生比较器将文本转为数值。
+    match = VARIABLE.fullmatch(value.removeprefix("="))
+    if not match or match[1] not in variables:
+        return MISSING
+    actual = variables[match[1]]
+    return f"={actual}" if value.startswith("=") else actual
 
 
 def branch_state(branch: dict, variables: dict) -> bool | None:

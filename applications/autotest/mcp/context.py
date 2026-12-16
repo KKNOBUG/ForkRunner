@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from hashlib import sha256
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -13,6 +14,7 @@ from .errors import ToolError
 from .store import StateStore, user_store
 
 _ACCESS_ERRORS = {401: "UNAUTHENTICATED", 403: "FORBIDDEN", 404: "NOT_FOUND"}
+IDENTITY_PATH = "/yk/autotest/mcp/identity/get"
 
 
 def service_origin(value: str) -> str:
@@ -83,7 +85,7 @@ class PlatformContext:
         :raises ToolError: 平台拒绝操作或依赖不可用
         """
         if not (
-            path.startswith("/yk/autotest/") or path in {"/yk/user/get_userinfo", "/yk/user/get_user_routers"}
+            path.startswith("/yk/autotest/")
             or (method == "POST" and path == "/yk/user/login")
         ):
             raise ToolError("INVALID_ARGUMENT", "调用失败, 平台路由无效")
@@ -126,7 +128,8 @@ class PlatformContext:
             raise ToolError(
                 errors.get(code, "VALIDATION_FAILED"), "操作失败, 平台未接受本次请求", {"platform_code": code}
             )
-        if path.startswith("/yk/autotest/"):
+        # 身份查询仅验证凭证，不属于业务回执需要重验的角色权限。
+        if path.startswith("/yk/autotest/") and path != IDENTITY_PATH:
             self.used_routes.add((method.upper(), path))
             if method.upper() == "GET" and path.endswith("/get") and isinstance(params, dict):
                 lookup = {"path": path, "params": params}
@@ -153,7 +156,7 @@ class PlatformContext:
         :return: 无
         """
         if self.routes is None:
-            self.routes = set(await self.api("POST", "/yk/user/get_user_routers"))
+            self.routes = set((await self.api("GET", IDENTITY_PATH))["routes"])
         if method.lower() + path not in self.routes:
             raise ToolError("FORBIDDEN", "访问失败, 当前账号缺少所需平台权限")
         self.used_routes.add((method.upper(), path))
@@ -195,9 +198,9 @@ async def platform_context(token: str) -> AsyncIterator[PlatformContext]:
     from configure import PROJECT_CONFIG
 
     if not token:
-        raise ToolError("UNAUTHENTICATED", "请先使用个人平台账号授权，再重试操作", {
-            "stdio": "在 MCP 客户端的秘密环境变量中设置个人 MCP_PLATFORM_TOKEN 后重启连接",
-            "http": "在 MCP 客户端重新连接此服务，并在授权页面完成个人账号授权",
+        raise ToolError("UNAUTHENTICATED", "鉴权失败, 请先配置平台访问令牌或完成个人授权", {
+            "stdio": "在 MCP 客户端的秘密环境变量 MCP_PLATFORM_TOKEN 中配置平台令牌后重启连接",
+            "http": "在客户端配置白名单账号的 Bearer 令牌，或完成个人账号授权",
         })
     if len(token) > 16384 or not token.isascii() or not token.isprintable():
         raise ToolError("UNAUTHENTICATED", "鉴权失败, 缺少有效的平台令牌")
@@ -210,11 +213,15 @@ async def platform_context(token: str) -> AsyncIterator[PlatformContext]:
         timeout=httpx.Timeout(180, connect=10),
     ) as client:
         ctx = PlatformContext(client, PROJECT_CONFIG.MCP_PUBLIC_URL.rstrip("/"))
-        info = await ctx.api("POST", "/yk/user/get_userinfo")
+        info = await ctx.api("GET", IDENTITY_PATH)
         if not isinstance(info, dict) or type(info.get("user_id")) is not int or info["user_id"] <= 0:
             raise ToolError("UNAUTHENTICATED", "鉴权失败, 无法确认平台账号")
         ctx.user_id = info["user_id"]
         ctx.username = (info.get("username") or "").strip()
-        ctx.token_version = info.get("token_version")
+        ctx.token_version = info["token_version"]
+        ctx.routes = set(info["routes"])
+        if info["whitelist"]:
+            # 后台任务只保存令牌摘要，续签同一令牌可继续执行，补发后须重新授权。
+            ctx.delegated = {"kind": "whitelist", "key": sha256(token.encode()).hexdigest()}
         ctx.store = user_store(ctx.user_id)
         yield ctx

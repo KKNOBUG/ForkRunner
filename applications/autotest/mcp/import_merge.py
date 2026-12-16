@@ -166,6 +166,12 @@ async def merge_target(
             raise MergeConflict("合并后同一项目出现重名脚本")
         if draft["mode"] == "single" and len(draft["scripts"]) > 1:
             draft["mode"] = "collection"
+        # 同一份JMX补传附件时沿用首次明确指定的环境，重新选择时以本次入参为准。
+        if previous.get("jmeter_env_name") and not incoming.get("jmeter_env_name"):
+            incoming["jmeter_env_name"] = previous["jmeter_env_name"]
+            targets = incoming.setdefault("jmeter_targets", deepcopy(previous["jmeter_targets"]))
+            for target_info in targets.values():
+                target_info.update(env_name=incoming["jmeter_env_name"], env_candidates=[])
         draft.setdefault("import_sources", {})[origin_key] = incoming
         draft["revision"] += 1
         draft["changes"] = [f"合并来源脚本 {s['name']}" for s in incoming["scripts"]]

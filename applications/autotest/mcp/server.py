@@ -6,7 +6,7 @@ import json
 import logging
 import sqlite3
 from collections.abc import Callable
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
@@ -32,6 +32,7 @@ class Grant:
     scopes: frozenset[str]
     grant_key: str | None = None
     grant_kind: str = "oauth"
+    context: PlatformContext | None = None
 
 
 grant: ContextVar[Grant] = ContextVar("scriptrunner_mcp_grant")
@@ -69,6 +70,11 @@ def make_server(
             "即使环境查询为空也要用完整地址创建草稿。按环境和地址唯一匹配直接使用，未指定环境或多项匹配时询问用户。"
             "用prepare_script的revise单独回复environment_answer。选择已有配置传question_id、env_id和config_mode。"
             "缺少配置时询问配置名称，用户明确确认后传question_id、env_name、config_name和confirm_create=true。"
+            "JMX导入例外：用户未指定应用且能读取文件时，优先将唯一的初始变量paso或appPaso传给上传会话，禁止根据请求头切换应用。"
+            "仅用户指定全脚本环境时给start_script_import传env_name。读取jmeter_environments，按origin汇总复用、待建及待选项。"
+            "可用prepare_script的revise单独传jmeter_environment，env_name批量指定待选目标，origins限定地址，"
+            "config_names按origin提供不含IP、端口和环境名的稳定服务名。不可推测未确定的目标。"
+            "待建项不逐条调用创建接口，展示计划后随save_script一次确认发布。"
             "保存后可说明补齐的公共接口和脚本标签。"
             "导入与样例验证不发送业务请求。用原request_id重试相同写操作。"
         ),
@@ -98,14 +104,13 @@ def make_server(
                 raise ToolError("FORBIDDEN", "调用失败, 客户端未获此操作的授权")
             if not auth.token:
                 check_operator(name, arguments, required=True)
-            async with context_factory(auth.token) as ctx:
+            async with (nullcontext(auth.context) if auth.context else context_factory(auth.token)) as ctx:
                 if auth.owner is not None and ctx.user_id != auth.owner:
                     raise ToolError("UNAUTHENTICATED", "鉴权失败, 平台账号与授权不符")
                 shared = auth.owner is None if shared_account is None else shared_account
                 check_operator(name, arguments, required=shared or not ctx.username)
-                ctx.delegated = (
-                    {"kind": auth.grant_kind, "key": auth.grant_key} if auth.grant_key else {"kind": "platform"}
-                )
+                if auth.grant_key:
+                    ctx.delegated = {"kind": auth.grant_kind, "key": auth.grant_key}
                 data = await dispatch(name, arguments, ctx)
             result = {"ok": True, "data": data}
         except ToolError as exc:

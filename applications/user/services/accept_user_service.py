@@ -1,4 +1,6 @@
 # -*- coding: utf-8 -*-
+import hashlib
+import hmac
 import traceback
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple, Union
@@ -32,6 +34,7 @@ from core.exceptions import (
 )
 from enums import BuiltinRoleCode, WhiteListTokenExpirePolicy, UserType
 from services import create_access_token, get_password_hash
+from services.dependency import _is_expired
 
 PERMANENT_TOKEN_EXPIRE_AT: datetime = datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
 
@@ -56,6 +59,22 @@ ALLOWED_ORDER_FIELDS: frozenset = frozenset({
 
 class AcceptUserService:
     """白名单用户服务。"""
+
+    @classmethod
+    async def token_matches(cls, user_id: int, digest: str) -> bool:
+        """核对后台委托绑定的白名单令牌是否仍然有效。
+
+        :param user_id: 受托账号主键
+        :param digest: 授权时的令牌摘要
+        :return: 账号启用且当前令牌未过期并与授权一致时返回真
+        """
+        try:
+            user, meta = await cls._load_target(user_id=user_id)
+        except NotFoundException:
+            return False
+        if user.state == 1 or user.is_superuser or not meta.token or _is_expired(meta.expire_time):
+            return False
+        return hmac.compare_digest(hashlib.sha256(meta.token.encode()).hexdigest(), digest)
 
     @classmethod
     async def create_accept_user(cls, data: AcceptUserCreate) -> Tuple[AcceptUser, User, str]:

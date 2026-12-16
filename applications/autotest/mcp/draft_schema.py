@@ -432,6 +432,16 @@ class EnvironmentChoice(DTO):
     config_mode: Name
 
 
+class JmeterEnvironment(DTO):
+    """一次补充JMX草稿中未确定的环境或更改待建配置名称。"""
+
+    env_name: EnvironmentName | None = Field(None, description="为未确定的固定目标指定执行环境")
+    origins: list[Name] = Field(default_factory=list, max_length=256, description="限定本次选择的服务地址，省略时处理全部待选目标")
+    config_names: dict[Name, Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]] = Field(
+        default_factory=dict, max_length=256, description="以预览中的完整origin为键指定待建服务配置名称"
+    )
+
+
 class RevisionInput(DTO):
     request_id: Name
     draft_only: DraftOnly = False
@@ -443,6 +453,7 @@ class RevisionInput(DTO):
     input_hints: list[Hint] = Field(default_factory=list)
     field_rules: list[FieldRule] = Field(default_factory=list)
     decisions: list[Decision] = Field(default_factory=list)
+    jmeter_environment: JmeterEnvironment | None = Field(None, description="仅用于JMX导入草稿，发布前不写入环境库")
     environment_answer: EnvironmentNames | EnvironmentChoice | None = Field(
         None, description="按 question_id 回复。选择已有配置传 env_id 和 config_mode。确认新增传 env_name、config_name 和 confirm_create=true。"
     )

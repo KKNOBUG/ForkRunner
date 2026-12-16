@@ -111,6 +111,9 @@ def derive_action(method: Optional[str], path: Optional[str]) -> str:
     method_text: str = str(method or "").upper()
     if method_text == "DELETE":
         return ACTION_DELETE
+    # MCP历史接口查询已创建任务的回执，保留原路径及其只读权限。
+    if method_text == "POST" and path == "/yk/autotest/mcp_runtime/task_created":
+        return ACTION_READ
     verb: Optional[str] = last_path_verb(path)
     if verb is not None:
         return VERB_ACTIONS[verb]

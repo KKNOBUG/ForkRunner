@@ -153,6 +153,8 @@ def preview(draft: dict) -> dict:
         )
     }
     info["uploads"] = upload_history(draft)
+    if "jmeter_environments" in draft:
+        info["jmeter_environments"] = draft["jmeter_environments"]
     info["auto_save"] = draft.get("auto_save", False)
     if draft.get("publication"):
         info.update({k: draft["publication"][k] for k in ("publication_id", "cases", "chain_id") if k in draft["publication"]})
@@ -536,9 +538,11 @@ async def revise(ctx: Any, data: RevisionInput) -> dict:
     if old["revision"] != data.expected_revision:
         raise ToolError("REVISION_CONFLICT", "草稿版本已变化", {"revision": old["revision"]})
     has_edits = any((data.edits, data.observations, data.input_hints, data.field_rules, data.decisions))
+    if data.jmeter_environment and (has_edits or data.environment_answer):
+        raise ToolError("INVALID_ARGUMENT", "修订失败, 请单独提交JMX环境选择")
     if data.environment_answer and has_edits:
         raise ToolError("INVALID_ARGUMENT", "修订失败, 请将环境回复与其他编辑分开提交")
-    if not has_edits and not data.environment_answer:
+    if not has_edits and not data.environment_answer and not data.jmeter_environment:
         raise ToolError("INVALID_ARGUMENT", "请提供要修订的内容")
     draft = deepcopy(old)
     # 只预览、文件导入和已发布脚本的后续编辑均保留为草稿。
@@ -592,6 +596,11 @@ async def revise(ctx: Any, data: RevisionInput) -> dict:
             await answer_environment(ctx, draft, data.environment_answer)
             draft["changes"].append("处理环境选择 " + data.environment_answer.question_id)
         else:
+            if data.jmeter_environment:
+                from .jmeter_environment import revise_environments
+
+                revise_environments(draft, data.jmeter_environment)
+                draft["changes"].append("更新JMX执行环境计划")
             await resolve_environments(ctx, draft)
         initial_baselines(draft)
         refresh(draft)

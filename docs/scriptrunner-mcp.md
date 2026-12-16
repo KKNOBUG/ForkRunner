@@ -9,7 +9,7 @@ ScriptRunner MCP 把平台上的接口、脚本、任务和报告接到支持 MC
 | 连接方式 | 工号处理 |
 | --- | --- |
 | 个人 HTTP OAuth | 使用默认的 `applications.autotest.mcp.http:create_app`。能够识别个人账号时免问，不能用工号覆盖平台身份 |
-| 第三方平台共用一个 HTTP 授权账号 | 将下方 Uvicorn 命令的工厂名改成 `applications.autotest.mcp.http:create_shared_app`。保留 OAuth 鉴权，逐次追问实际操作人的工号 |
+| 第三方平台共用一个 HTTP 授权账号 | 将下方 Uvicorn 命令的工厂名改成 `applications.autotest.mcp.http:create_shared_app`。支持白名单令牌和 OAuth，逐次追问实际操作人的工号 |
 | stdio | 默认按无法区分个人处理。只有令牌由个人独享时，才在启动参数中添加 `--personal-account` 免问 |
 
 共享客户端和个人客户端发出的同一份凭证无法自动区分。HTTP 网关未授权时仍返回 401。stdio 缺少有效平台凭证时，填写工号也无法读写平台。使用共享模式时为该连接配置仅具备所需权限的平台账号，避免通过聊天传递凭证。
@@ -29,7 +29,7 @@ ScriptRunner MCP 把平台上的接口、脚本、任务和报告接到支持 MC
 ## 接入本地 Agent
 
 1. 按项目 README 启动平台后端，使用项目已有的 Python 3.13 虚拟环境。平台原生任务使用现有 Celery worker 和 Beat。首次部署本版后端，使用平台管理员刷新路由（`POST /yk/base/router/refresh`），按角色授予需要的项目、脚本、步骤、任务、报告及导入权限。
-2. 使用自己的平台登录令牌（平台登录接口为 `POST /yk/user/login`）。把令牌放入启动 MCP 子进程的环境变量 `MCP_PLATFORM_TOKEN`，或放入仅当前用户可读的 `backend/.env`。使用客户端的秘密配置传入令牌。平台与网关分开部署时，配置 `MCP_PLATFORM_URL` 为平台根地址。
+2. 长期连接使用下文的白名单访问令牌，个人临时连接也支持平台登录令牌。通过客户端的秘密配置将令牌原文传入子进程环境变量 `MCP_PLATFORM_TOKEN`，不带 `Bearer` 前缀。平台与网关分开部署时，配置 `MCP_PLATFORM_URL` 为平台根地址。
 3. 在支持 stdio 的 MCP 客户端添加下面的服务。路径为本工作区的示例，其他机器应换成实际绝对路径。脚本可从任意目录启动。`--family all` 同时提供两个工具组，也可选 `scripts` 或 `imports`。
 
 ```json
@@ -69,9 +69,18 @@ ScriptRunner MCP 把平台上的接口、脚本、任务和报告接到支持 MC
 }
 ```
 
-使用 OAuth 时，客户端需要支持授权码流程、PKCE S256 和对应端点的 `resource` 参数。固定服务连接也可选择下列长期集成令牌，直接使用 HTTP 请求头。
+使用 OAuth 时，客户端需要支持授权码流程、PKCE S256 和对应端点的 `resource` 参数。固定服务连接推荐采用平台白名单令牌。
 
-### Dify 长期集成令牌
+### 平台白名单长期令牌
+
+1. 同步平台的 `tbx_accept_user` 表和路由，先部署平台，再更新 MCP 网关和处理导入、调度的 worker。
+2. 管理员调用 `POST /user/accept/create`，提交专用账号 `username`、名称 `alias` 和有效期 `expire_policy`（如 `12个月` 或 `永久有效`）。可用 `role_ids` 指定角色，省略时平台绑定普通用户角色。请按实际需要限制角色和数据范围。
+3. 将返回的 `data.access_token` 保存到客户端凭据管理器。HTTP 连接向 `/mcp` 发送 `Authorization: Bearer <白名单访问令牌>`，关闭该连接的 OAuth 自动授权。个人登录令牌不能直接作为 HTTP MCP Bearer 使用。远程连接使用 HTTPS，避免把令牌写入聊天、源码、URL 或日志。
+4. 通过 `tools/list` 验证连接，再用 `get_script_context(kind=projects)` 核对实际可见的应用。平台通过 `GET /yk/autotest/mcp/identity/get` 确认身份与自动化权限。白名单令牌可用于平台接口，业务操作受账号当前角色和数据范围约束，个人中心仍禁止访问。
+
+管理员使用 `POST /user/accept/token_renew` 续签，使用 `POST /user/accept/token_revoke` 撤销，均可传 `user_id` 或 `username`。已有令牌续签后仍有效，撤销后续签会补发新令牌。过期、撤销或停用后，网关返回 401，导入和受托任务在下次核验时停止。补发后需更新连接，并重新授权原有任务。更换账号会切换到新账号的草稿和回执。
+
+### 兼容旧版 MCP 集成令牌
 
 本机 Docker 部署的 Dify 使用 `http://scripts.sr.internal/mcp`，专用代理转发到 `http://127.0.0.1:8520/mcp`。在服务的「请求头」中设置 `Authorization`，值为 `Bearer <集成令牌>`。Bearer 后有一个空格。切换已有 OAuth 连接时需清除该连接旧的 OAuth 凭证，避免刷新工具时覆盖请求头。保留原服务器标识符并刷新工具列表。
 
@@ -246,6 +255,16 @@ JMX 按文件中的测试计划和线程组顺序转换。每个含可转换请�
 3. 调用 `start_script_import`，传 `request_id,project_id,file_id`（使用会话返回的项目编号和 `main_file_id`）及 `dependencies`。默认新建独立草稿。只需启用组及其中启用的组件时，在新建 JMX 草稿时传 `enabled_only=true`。用 `get_script_import(import_id)` 分页查看 `mapped/config_needed/changed/unsupported`。返回的 `draft_id/revision` 直接用于编排。只有可确定的语言与控制流子集会被转换。未绑定的公共接口、环境、标签或不支持的处理器会带出位置及影响范围。
 4. 补上传同一来源的依赖时，在下次 `start_script_import` 传入 `target={"draft_id":"…","expected_revision":2}`。平台对照上次转换结果合并，保留用户对其他字段的修改。若版本已变化，或文件与用户改了同一字段，回执会指向单独保留的转换稿。
 5. 在 `publication_defaults` 核对待补的标签及公共接口。完整导入 JMX 使用「Jmeter导入」，显式仅导入启用项及其他来源沿用「AI生成」。显式指定的标签和接口优先。已绑定环境且路径固定的 HTTP 请求按项目、配置、方法和路径匹配公共接口。确认 `save_script` 后，在同一事务中补齐缺失资源并新建脚本。公共接口只登记目标信息，不复制脚本的私有请求头、正文和变量。发布失败时一并回滚本次新增的标签和接口，已有应用和环境配置保持不变。
+
+#### JMX 的执行环境
+
+Agent 能读取本地 JMX 且用户未指定应用时，可把初始变量中唯一的 `paso` 或 `appPaso` 交给上传会话选择已有应用。应用不唯一时先核对归属。上传后的文件与会话应用不一致时，MCP 会提示核对，不会自动切换应用。
+
+如已确认整份文件使用 UAT1，调用 `start_script_import` 时传 `"env_name": "UAT1"`。省略时，MCP 对有应用或环境线索的文件按请求地址判断，优先取直接引用的环境名，再看同作用域内唯一同值的环境变量。只有声明、没有实际请求指向的环境不会创建。Host 请求头与实际地址不一致时，请核对虚拟主机路由。
+
+- 在 `jmeter_environments` 查看各组目标 `origin`、覆盖的步骤 `affected_keys` 和计划动作。已有匹配配置显示 `reuse`，缺少配置且环境明确时显示 `create`。同一应用、环境和服务地址下的请求共享配置，端口不同则分组。
+- 在 `questions` 核对待选目标。可在 `prepare_script(action="revise")` 中单独传 `"jmeter_environment": {"env_name": "UAT1"}`，一次补齐所有未确定的固定地址。可用 `origins` 限定地址，或用 `config_names` 指定待建服务名，例如 `{"https://orders.example": "订单服务"}`。地址取自预览，已有配置保留原名。动态主机、缺少端口的 TCP 请求或冲突项需要先处理。
+- 确认 `save_script` 时，MCP 会复核权限和目标，按需补齐环境字典、应用的 APP 绑定和服务配置。发布回执中 `created`、`reused` 分别表示本次新增和复用的配置。仅预览不会创建环境，保存失败会回滚本次新增记录。重复导入可复用同一批配置，另存为第二份脚本时仍需使用不同的脚本名。
 
 #### 查询谁上传了附件
 

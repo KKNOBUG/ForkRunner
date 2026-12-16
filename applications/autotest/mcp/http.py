@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from functools import partial
 from urllib.parse import urlsplit
 
@@ -95,11 +95,13 @@ class ProtectedMCP:
         self.provider = provider
         self.manager = manager
 
-    async def authenticate(self, authorization: str) -> Grant | None:
-        """校验MCP资源的长期集成令牌或OAuth访问令牌。
+    async def authenticate(self, authorization: str, stack: AsyncExitStack) -> Grant | None:
+        """校验平台白名单令牌或已有的MCP授权。
 
         :param authorization: 请求中的认证信息
+        :param stack: 当前HTTP请求的资源管理器
         :return: 本次请求的委托或空值
+        :raises ToolError: 无法访问平台鉴权服务
 
         单次调用，仅用于主干解耦，无复用意图
         """
@@ -108,6 +110,12 @@ class ProtectedMCP:
             return None
         if auth[1].startswith(TOKEN_PREFIX):
             return await integration_grant(auth[1], self.provider.resource)
+        if auth[1].count(".") == 2:
+            # JWT形状仅用于分流，签名、当前令牌及有效期全部由平台校验。
+            ctx = await stack.enter_async_context(platform_context(auth[1]))
+            if ctx.delegated["kind"] != "whitelist":
+                return None
+            return Grant(auth[1], ctx.user_id, frozenset(SCOPES), context=ctx)
         key = digest(auth[1])
         row = await self.provider.store.get("oauth_access", key)
         if not row or row["resource"] != self.provider.resource:
@@ -123,18 +131,22 @@ class ProtectedMCP:
         :param send: 响应通道
         :return: 无
         """
-        identity = await self.authenticate(Headers(scope=scope).get("authorization", ""))
-        if identity is None:
-            metadata = self.provider.origin + "/.well-known/oauth-protected-resource" + MCP_PATH
-            await Response(
-                status_code=401, headers={"WWW-Authenticate": f'Bearer resource_metadata="{metadata}"'}
-            )(scope, receive, send)
-            return
-        bound = grant.set(identity)
-        try:
+        async with AsyncExitStack() as stack:
+            try:
+                identity = await self.authenticate(Headers(scope=scope).get("authorization", ""), stack)
+            except ToolError as exc:
+                if exc.code == "DEPENDENCY_UNAVAILABLE":
+                    await Response(status_code=503)(scope, receive, send)
+                    return
+                identity = None
+            if identity is None:
+                metadata = self.provider.origin + "/.well-known/oauth-protected-resource" + MCP_PATH
+                await Response(
+                    status_code=401, headers={"WWW-Authenticate": f'Bearer resource_metadata="{metadata}"'}
+                )(scope, receive, send)
+                return
+            stack.callback(grant.reset, grant.set(identity))
             await self.manager.handle_request(scope, receive, send)
-        finally:
-            grant.reset(bound)
 
 
 async def upload_page(request: Request) -> Response:

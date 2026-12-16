@@ -13,7 +13,7 @@ from enums import ResourceTag
 from services import get_current_username
 
 from .draft_compile import binding_name, compile_draft, evaluate
-from .draft_defaults import apply_defaults
+from .draft_defaults import apply_defaults, publication_defaults
 from .draft_copy import definition_digest
 from .draft_rules import digest, step_entries
 from .draft_schema import Save
@@ -152,7 +152,20 @@ async def publish_native(draft: dict, ctx: Any, services: Any, scope: Any) -> di
             ).values_list("case_code", flat=True)
             if set(present) != expected:
                 raise ToolError("REVIEW_STALE", "此前提交的正式脚本已变化")
+            if committed.get("jmeter_environments"):
+                from .jmeter_publication import restore_jmeter_environments
+
+                restore_jmeter_environments(draft, committed["jmeter_environments"])
             return committed
+        environments = []
+        if draft.get("jmeter_environments"):
+            from .jmeter_publication import apply_jmeter_environments
+
+            # 环境与脚本共享当前事务。收到真实配置标识后才能匹配公共接口并完成校验。
+            environments = await apply_jmeter_environments(ctx, services, scope, draft)
+            draft["publication_defaults"] = publication_defaults(draft)
+            if problems := evaluate(draft):
+                raise ToolError("VALIDATION_FAILED", "发布失败, 请核对环境绑定后的脚本配置", problems)
         # 同一配置标识可存在于多个环境，使用三项共同确定执行目标。
         tcp_bindings = {
             (step["project_id"], step["env_ref"]["env_id"], step["env_ref"]["config_mode"])
@@ -288,6 +301,8 @@ async def publish_native(draft: dict, ctx: Any, services: Any, scope: Any) -> di
             "issues": [],
             "pending_items": [],
         }
+        if environments:
+            result["jmeter_environments"] = environments
         # 本地SQLite与原生库不能共享事务；原生锚点保存已提交的不可变回执，可在崩溃重试时重建索引。
         publication = next(
             value for kind, _, value in publication_index(draft, result) if kind == "publication"
@@ -388,6 +403,8 @@ async def publish(ctx: Any, data: Save, services: Any, scope: Any) -> dict:
         async with in_transaction() if isinstance(ctx.store, MySQLStore) else nullcontext():
             result = await publish_native(current, ctx, services, scope)
             records = publication_index(current, result)
+            if result.get("jmeter_environments"):
+                current["jmeter_environments"] = result["jmeter_environments"]
             current.update(state="published", publication=result)
             if not await ctx.store.commit_publication(current, records):
                 raise ToolError("REVISION_CONFLICT", "发布回执与当前修订不符")

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+from dataclasses import dataclass, field
 from typing import Any
 
 from lxml import etree
@@ -21,14 +22,11 @@ from enums import (
 _NAME = r"[A-Za-z_][A-Za-z0-9_.-]*"
 _REFERENCE = re.compile(rf"\$\{{({_NAME})\}}")
 _LITERAL = r"[A-Za-z0-9_.-]{1,128}"
-_GROOVY_ENUM = re.compile(
-    rf"""\$\{{__groovy\(\s*vars\.get\(\s*(?P<vq>['"])(?P<name>{_NAME})(?P=vq)\s*\)"""
-    rf"""\s*(?P<operator>==|!=)\s*(?P<eq>['"])(?P<value>{_LITERAL})(?P=eq)\s*\)\}}"""
-)
-_GROOVY_EQUALS = re.compile(
-    rf"""\$\{{__groovy\(\s*vars\.get\(\s*(?P<vq>['"])(?P<name>{_NAME})(?P=vq)\s*\)"""
-    rf"""\.equals\(\s*(?P<eq>['"])(?P<value>{_LITERAL})(?P=eq)\s*\)\s*\)\}}"""
-)
+_GROOVY_CALL = re.compile(r"\$\{__groovy\(([^,{}]+),?\)\}")
+_GROOVY_VARIABLE = rf"""vars\.get\(\s*(?P<vq>['"])(?P<name>{_NAME})(?P=vq)\s*\)"""
+_GROOVY_VALUE = rf"""(?P<eq>['"])(?P<value>{_LITERAL})(?P=eq)"""
+_GROOVY_ENUM = re.compile(rf"{_GROOVY_VARIABLE}\s*(?P<operator>==|!=)\s*{_GROOVY_VALUE}")
+_GROOVY_EQUALS = re.compile(rf"{_GROOVY_VARIABLE}\.equals\(\s*{_GROOVY_VALUE}\s*\)")
 # 输入的引号、反斜杠或换行可改变替换后的JS语法，只处理可证明仍是单个字面量的值。
 _JS_TEXT = r"[\w .:-]{0,128}"
 _JS_NUMBER = r"-?(?:0|[1-9][0-9]{0,14})(?:\.[0-9]{1,15})?"
@@ -46,7 +44,52 @@ _LOOP_CONTROLLERS = {"LoopController", "ForeachController", "WhileController"}
 _RANDOM_COUNT = re.compile(r"\$\{__Random\(\s*\+?([0-9]{1,3})\s*,\s*\+?([0-9]{1,3})\s*,?\)\}")
 _MAX_LOOP_ROUNDS = 100
 _MAX_ITERABLE_LENGTH = 512
-_WHILE_LIMIT_MESSAGE = "已转换条件循环，平台最多执行100轮，请确认原循环的结束条件"
+_WHILE_LIMIT_MESSAGE = "已转换条件循环，平台最多执行100轮，默认超时120秒，请确认原循环的结束条件"
+
+
+@dataclass
+class BranchCoverage:
+    """追踪连续枚举分支覆盖的取值和共同写入的变量。"""
+
+    expression: str = ""
+    included: set[str] = field(default_factory=set)
+    excluded: set[str] | None = None
+    common: set[str] = field(default_factory=set)
+
+    def add(self, condition: dict, writes: set[str], stable: dict[str, str]) -> set[str]:
+        """仅在同一变量的所有可能取值都有分支处理时返回公共产出。
+
+        :param condition: 当前分支的原生条件
+        :param writes: 当前分支执行时确定写入的变量
+        :param stable: 不会被步骤改写的静态变量
+        :return: 后续步骤可引用的公共变量
+        """
+        expr = condition["condition_expr"]
+        name = _REFERENCE.fullmatch(expr.removeprefix("="))
+        if not expr.startswith("=") or not name or name[1] not in stable:
+            self.expression = ""
+            return set()
+        if expr != self.expression:
+            self.expression = expr
+            self.included.clear()
+            self.excluded = None
+            self.common = writes.copy()
+        else:
+            self.common.intersection_update(writes)
+        operation = condition["condition_compare"]
+        value = condition["condition_value"]
+        values = set(json.loads(value)) if operation in {
+            AutoTestAssertionOperation.IN_SET, AutoTestAssertionOperation.NOT_IN_SET
+        } else {value}
+        if operation in {AutoTestAssertionOperation.EQUAL, AutoTestAssertionOperation.IN_SET}:
+            self.included.update(values)
+        else:
+            self.excluded = values if self.excluded is None else self.excluded & values
+        # 否定分支留下的缺口必须全部被正向分支覆盖。
+        if self.excluded is not None and self.excluded <= self.included:
+            self.expression = ""
+            return self.common
+        return set()
 
 
 def _condition(expr: str, operation: AutoTestAssertionOperation, value: Any) -> dict[str, Any]:
@@ -67,12 +110,36 @@ def _enum_condition(expression: str, known_names: set[str]) -> tuple[str, dict[s
     :param known_names: 使用前有来源的变量名
     :return: 变量名与平台比较条件或空值
     """
-    match = _GROOVY_ENUM.fullmatch(expression) or _GROOVY_EQUALS.fullmatch(expression)
-    if not match or match["name"] not in known_names or len(match["name"]) > 124:
+    call = _GROOVY_CALL.fullmatch(expression)
+    if not call:
+        return None
+    body = call[1].strip()
+    negated = body.startswith("!(") and body.endswith(")")
+    if negated:
+        body = body[2:-1]
+    name = ""
+    values = []
+    # 只有同一变量的等值析取才能合并成集合判断，整组取反时用补集。
+    for term in body.split("||"):
+        text = term.strip()
+        match = _GROOVY_EQUALS.fullmatch(text) or _GROOVY_ENUM.fullmatch(text)
+        if not match or (name and match["name"] != name):
+            return None
+        name = match["name"]
+        if match.groupdict().get("operator") == "!=":
+            if "||" in body:
+                return None
+            negated = not negated
+        values.append("=" + match["value"])
+    if name not in known_names or len(name) > 124:
         return None
     # 两侧加相同前缀，避免平台把布尔或数字字符串归一化，保留JMeter的字符串相等语义。
-    operation = AutoTestAssertionOperation.NOT_EQUAL if match.groupdict().get("operator") == "!=" else AutoTestAssertionOperation.EQUAL
-    return match["name"], _condition("=${" + match["name"] + "}", operation, "=" + match["value"])
+    expr = "=${" + name + "}"
+    if len(values) == 1:
+        operation = AutoTestAssertionOperation.NOT_EQUAL if negated else AutoTestAssertionOperation.EQUAL
+        return name, _condition(expr, operation, values[0])
+    operation = AutoTestAssertionOperation.NOT_IN_SET if negated else AutoTestAssertionOperation.IN_SET
+    return name, _condition(expr, operation, json.dumps(values, separators=(",", ":")))
 
 
 def _js_condition(expression: str, variables: dict[str, str]) -> dict[str, Any] | None:
@@ -137,11 +204,12 @@ def _while_fields(
         return {"loop_mode": AutoTestLoopMode.CONDITION.value, "loop_conditions": enum_condition[1]}, _WHILE_LIMIT_MESSAGE
     ref = _REFERENCE.fullmatch(expression)
     initial = variables.get(ref[1]) if ref else expression
-    if len(expression) <= 128 and initial is not None and initial.lower() == "false":
+    mutable = ref and ref[1] in available and ref[1] in writes
+    if len(expression) <= 128 and (mutable or (initial is not None and initial.lower() == "false")):
         return {
             "loop_mode": AutoTestLoopMode.CONDITION.value,
             "loop_conditions": _condition(expression, AutoTestAssertionOperation.NOT_EQUAL, False),
-        }, ""
+        }, _WHILE_LIMIT_MESSAGE if mutable else ""
     return None, "While条件依赖采样结果、动态脚本或缺少可确认的退出条件"
 
 
@@ -257,6 +325,9 @@ def convert_controller(
         fields, message = _foreach_fields(props, variables, reserved_names)
     else:
         fields, message = _while_fields(props.get("WhileController.condition", ""), variables, available, while_writes or set())
+        if fields:
+            # 沿用脚本编辑器的条件循环超时，MCP编译也要求指定正数超时。
+            fields["loop_timeout"] = 120
     if fields is None:
         return None, message
     # 原生循环每轮都会写索引，即使源脚本不用索引也必须分配独立名称。

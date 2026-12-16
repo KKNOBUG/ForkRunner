@@ -21,6 +21,7 @@ from .import_result import Conversion
 from .operator_identity import OperatorInput
 from .project_selection import ProjectSelection, select_project
 from .draft_rules import step_entries
+from .draft_schema import EnvironmentName
 
 
 MAX_FILE = 1024 * 1024
@@ -77,6 +78,7 @@ class Start(Input):
     dependencies: list[Dependency] = Field(default_factory=list, max_length=MAX_FILES - 1)
     target: DraftTarget | None = None
     enabled_only: bool = False
+    env_name: EnvironmentName | None = Field(None, description="仅JMX，用户指定的整份脚本执行环境，优先于变量推断")
 
 
 class GetImport(Input):
@@ -255,6 +257,8 @@ async def _start(ctx: Any, req: Start) -> dict:
     key = hashlib.sha256(req.request_id.encode()).hexdigest()
     # 沿用旧任务的指纹，显式限定启用组时才加入新选项。
     excluded = set() if req.enabled_only else {"enabled_only"}
+    if req.env_name is None:
+        excluded.add("env_name")
     fingerprint = hashlib.sha256(req.model_dump_json(exclude=excluded).encode()).hexdigest()
     existing = await ctx.store.get("import", key)
     if existing:
@@ -273,6 +277,8 @@ async def _start(ctx: Any, req: Start) -> dict:
         raise ToolError("NOT_FOUND", "导入失败, 主文件上传未完成")
     main = {**item, "project_id": req.project_id}
     fmt = _FORMATS[PurePath(main["name"]).suffix.lower()]
+    if req.env_name and fmt != "jmeter":
+        raise ToolError("INVALID_ARGUMENT", "导入失败, 仅JMX文件支持指定执行环境")
     if req.enabled_only:
         if fmt != "jmeter" or req.target:
             raise ToolError("INVALID_ARGUMENT", "导入失败, 仅支持新建JMX草稿时选择启用组")
@@ -336,6 +342,10 @@ async def complete_source(ctx: Any, key: str, fingerprint: str, source: dict) ->
             metadata = {
                 "uploader": main.get("uploader"), "enabled_only": req.enabled_only,
             }
+            if fmt == "jmeter":
+                from .jmeter_environment import environment_sources
+
+                metadata.update(await environment_sources(ctx, req.project_id, req.env_name, result))
             basis.update(metadata)
             draft = None
             if req.target:
@@ -368,9 +378,14 @@ async def complete_source(ctx: Any, key: str, fingerprint: str, source: dict) ->
             if fmt == "jmeter":
                 # 合并草稿可能已有其他来源的请求，回执只标记本次导入且仍未绑定的步骤。
                 imported = {step["step_key"] for _, step, _ in step_entries(result.scripts)}
+                planned = set()
+                if "jmeter_environments" in draft:
+                    data["jmeter_environments"] = draft["jmeter_environments"]
+                    planned = {k for group in draft["jmeter_environments"] for k in group["affected_keys"]}
                 unbound = [
                     step["step_key"] for _, step, _ in step_entries(draft["scripts"])
-                    if step["step_key"] in imported and step["kind"] in {"http", "tcp"} and not step.get("env_ref")
+                    if step["step_key"] in imported and step["step_key"] not in planned
+                    and step["kind"] in {"http", "tcp"} and not step.get("env_ref")
                 ]
                 if unbound:
                     result.record(

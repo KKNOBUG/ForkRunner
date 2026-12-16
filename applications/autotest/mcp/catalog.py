@@ -124,7 +124,8 @@ TOOLS = {
         "来源分别用 response_json、response_xml。仅明确要求整个返回数据时传 scope=ALL，可省略 expr。"
         "应用只能选已有记录。创建时把执行环境名传给 env_name，保留完整请求 URL。查不到环境也要先建稿。"
         "已有匹配配置自动绑定。缺少配置时询问用户配置名称，确认后用 revise 单独提交 environment_answer，"
-        "包含 question_id、env_name、config_name、confirm_create=true。",
+        "包含 question_id、env_name、config_name、confirm_create=true。"
+        "JMX导入若有jmeter_environments，待建配置随发布创建。用revise单独传jmeter_environment批量指定待选环境或配置名称。",
     ),
     "verify_script_samples": (
         Verify,
@@ -151,13 +152,15 @@ TOOLS = {
         Open | GetUpload | Upload,
         "imports.write",
         "打开会话时若返回EMPLOYEE_NO_REQUIRED，先询问用户工号并用原请求键补传employee_no。"
-        "建立上传会话。只接受已有应用的project_id、唯一全名project_name或标识paso，未指定时先询问用户。上传后返回上传账号。",
+        "建立上传会话。只接受已有应用的project_id、唯一全名project_name或标识paso。"
+        "未指定应用且能读取JMX时，可用唯一的初始变量paso或appPaso选择已有应用。其余情况先确认所属应用。",
     ),
     "start_script_import": (
         Start,
         "imports.write",
         "使用会话返回的project_id和file_id新建草稿。完整导入JMX默认使用Jmeter导入标签，"
-        "保留停用步骤并跳过执行，未匹配的环境跳过绑定。传enabled_only=true可仅导入启用项并确认缺失的环境。",
+        "保留停用步骤并跳过执行。传enabled_only=true可仅导入启用项。仅JMX支持env_name指定整份文件的执行环境。"
+        "默认从JMX初始变量识别环境，唯一匹配自动复用。查看jmeter_environments并在发布前展示待建配置，预览不写库。",
     ),
     "get_script_import": (GetImport, "imports.read", "查看导入结果、来源位置、函数映射、草稿版本和待补信息。"),
 }

@@ -12,7 +12,7 @@ from pydantic import ValidationError
 
 from applications.autotest.dependencies import AutoTestServices
 from applications.autotest.schemas.autotest_step_schema import AutoTestStepTreeUpdateList
-from applications.autotest.services.autotest_jmeter_controls import convert_controller
+from applications.autotest.services.autotest_jmeter_controls import BranchCoverage, convert_controller
 from applications.autotest.services.autotest_jmeter_functions import parse_jmeter_template
 from applications.autotest.services.autotest_jmeter_http import convert_http
 from applications.autotest.services.autotest_jmeter_tag import JMETER_TAG_NAME
@@ -41,6 +41,7 @@ _LISTENERS = {"ResultCollector", "Summariser", "BackendListener"}
 _CONFIG_SUFFIXES = ("Manager", "Timer", "Assertion", "PreProcessor", "PostProcessor", "Extractor", "Config")
 _VARIABLE = re.compile(r"[\w.-]{1,255}\Z")
 _REFERENCE = re.compile(r"\$\{([\w.-]+)\}")
+_IPV4_LITERAL = re.compile(r"(?:[0-9]{1,3}\.){3}[0-9]{1,3}")
 
 
 def _kind(node: etree._Element) -> str:
@@ -282,6 +283,10 @@ class _Preview:
                 value = _property(arg, "Argument.value")
                 self.initial.pop(key, None)
                 self.function_variable_chars.pop(key, None)
+                # 环境别名只能引用已声明的固定IP，不能把函数或尚未定义的变量当作主机。
+                alias = _REFERENCE.fullmatch(value)
+                if alias and _IPV4_LITERAL.fullmatch(self.initial.get(alias[1], "")):
+                    value = self.initial[alias[1]]
                 template = parse_jmeter_template(value)
                 if template.writes is None:
                     self.initial.clear()
@@ -321,11 +326,13 @@ class _Preview:
         scope = outer + own_config if own_config else outer
         steps: list[dict] = []
         produced: set[str] = set()
+        coverage: BranchCoverage | None = None
         for item in items:
             kind = item.kind
             if _is_config(kind) or kind in _LISTENERS:
                 continue
             if kind in _REFERENCES:
+                coverage = None
                 self.summary["unsupported_components"] += 1
                 self.issue(item, "REFERENCE_UNSUPPORTED", "暂不转换外部引用、模块引用或模板定义", [])
                 if kind != "TestFragmentController":
@@ -334,30 +341,36 @@ class _Preview:
             # 停用子树可引用上文，但它的提取、赋值和处理器不能改变后续步骤的变量来源。
             local = available.copy() if item.disabled else available
             if kind in {"HTTPSamplerProxy", TCP_SAMPLER}:
-                step, names = self.sampler(item, scope, local, blocked)
-                nested = [step]
+                nested, names = self.sampler(item, scope, local, blocked)
             else:
                 nested, names = self.control(item, scope, local, blocked)
+            steps.extend(nested)
             if item.disabled:
                 reason = "原组件已停用，保留对应步骤并默认跳过"
                 refs = self.step_refs(nested)
                 self.disabled_refs.update(refs)
                 self.issue(item, "NODE_DISABLED", reason, refs, True)
                 self.mark_skipped(nested, reason)
+                continue
+            if kind == "IfController" and names:
+                coverage = coverage or BranchCoverage()
+                condition = nested[0]["branch_items"][0]["branch_conditions"]
+                names = coverage.add(condition, names, self.stable)
+                available.update(names)
             else:
-                produced.update(names)
-            steps.extend(nested)
+                coverage = None
+            produced.update(names)
         return steps, produced & available
 
     def sampler(self, item: _Component, scope: list[_Component], available: set[str],
-                blocked: bool) -> tuple[dict, set[str]]:
+                blocked: bool) -> tuple[list[dict], set[str]]:
         """转换请求采样器并更新后续步骤可引用的变量。
 
         :param item: 采样器
         :param scope: 继承的配置
         :param available: 当前可用变量名
         :param blocked: 祖先是否已降级
-        :return: 转换步骤和实际产出的变量名
+        :return: 按执行顺序排列的等待和请求步骤及实际产出的变量名
         :raises ParameterException: 展开作用域超过解析预算
         """
         scope = scope + [c for c in item.children if c.kind not in _LISTENERS]
@@ -370,6 +383,14 @@ class _Preview:
                 available.difference_update(available.copy() if writes is None else writes)
         static = {key: value for key, value in self.stable.items() if key in available}
         modifiers = [c.node for c in scope]
+        # 定时器作用于范围内每个采样器，不能只在控制器末尾等待一次。
+        delays = [_property(node, "ConstantTimer.delay") for node in modifiers if node.tag == "ConstantTimer"]
+        wait = 0
+        if delays and all(re.fullmatch(r"[0-9]{1,6}", delay) for delay in delays):
+            milliseconds = sum(map(int, delays))
+            if milliseconds <= 300000:
+                wait = milliseconds / 1000
+                modifiers = [node for node in modifiers if node.tag != "ConstantTimer"]
         if item.kind == TCP_SAMPLER:
             self.summary["tcp_requests"] += 1
             # 停用子树仅按组内初值预览目标，匹配后也不自动启用请求。
@@ -394,14 +415,21 @@ class _Preview:
         step["_ref"] = item.ref
         step["_path"] = item.path
         self.charge(step)
+        steps = [step]
+        if wait:
+            timer = dict(step_type=AutoTestStepType.WAIT.value, step_name="请求前等待", wait=wait,
+                         step_is_skipped=step["step_is_skipped"], step_desc=step["step_desc"],
+                         _ref=item.ref + "_wait", _path=item.path)
+            self.charge(timer)
+            steps.insert(0, timer)
         for modifier in scope:
             writes = modifier.writes
             available.difference_update(available.copy() if writes is None else writes)
         available.difference_update(available.copy() if item.writes is None else item.writes)
         if step["step_is_skipped"]:
-            return step, set()
+            return steps, set()
         available.update(produced)
-        return step, produced
+        return steps, produced
 
     def control(self, item: _Component, scope: list[_Component], available: set[str],
                 blocked: bool) -> tuple[list[dict], set[str]]:
@@ -411,7 +439,7 @@ class _Preview:
         :param scope: 继承的配置
         :param available: 当前可用变量
         :param blocked: 祖先是否已降级
-        :return: 生成的步骤和确定产生的变量
+        :return: 生成的步骤和产出变量，条件分支的产出由同层覆盖范围决定是否可用
         """
         if item.kind in _SIMPLE:
             steps, names = self.convert_level(item.children, scope, available, blocked)
@@ -468,8 +496,8 @@ class _Preview:
             self.mark_skipped([native], reason)
         if native["step_type"] == AutoTestStepType.IF:
             native["branch_items"][0]["branch_children"] = children
-        else:
-            native["children"] = children
+            return [native], writes
+        native["children"] = children
         return [native], set()
 
     @staticmethod

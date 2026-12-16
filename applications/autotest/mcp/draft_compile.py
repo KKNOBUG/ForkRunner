@@ -239,9 +239,15 @@ def evaluate(draft: dict) -> list[dict]:
             issues.append(
                 issue("UNSUPPORTED_EXPRESSION", "初始变量包含未支持的运行表达式", script["script_key"])
             )
+    deferred = {}
+    if draft.get("jmeter_environments"):
+        from .jmeter_environment import pending_jmeter_fields
+
+        deferred = pending_jmeter_fields(draft)
     for _, step, _ in entries:
         planned = step["step_key"] in defaults.get("public_apis", {})
-        issues.extend(i for i in check_step(step) if i["code"] != "ASSET_REQUIRED" or not planned)
+        issues.extend(i for i in check_step(step) if (i["code"] != "ASSET_REQUIRED" or not planned)
+                      and i["code"] not in deferred.get(step["step_key"], ()))
     issues.extend(binding_issues(draft, entries))
     issues.extend(compile_matrices(draft)[1])
     return issues

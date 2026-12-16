@@ -75,6 +75,7 @@ class ImportContext:
         from applications.autotest.schemas.autotest_env_config_schema import AutoTestEnvConfigSelect
         from applications.autotest.views.autotest_env_view import list_environments
         from applications.autotest.views.autotest_env_config_view import search_env_configs
+        from applications.autotest.views.autotest_project_view import get_project
 
         queries = {
             "/yk/autotest/env/list": (list_environments, ResourceTag.ENV, "env_in", AutoTestEnvListQuery),
@@ -83,6 +84,7 @@ class ImportContext:
             ),
         }
         backends = {
+            "/yk/autotest/project/get": (get_project, ResourceTag.PROJECT, {"project_code": None}),
             "/yk/autotest/case/get": (get_case, ResourceTag.CASE, {"case_code": None}),
             "/yk/autotest/detail/get": (
                 get_step_detail,
@@ -113,6 +115,32 @@ class ImportContext:
         return envelope["data"]
 
 
+async def _import_grant_valid(owner: int, actor: dict) -> bool:
+    """按授权来源核验后台导入权限。
+
+    :param owner: 消息中的用户标识
+    :param actor: 入队时从平台身份取出的受托信息
+    :return: 原委托允许继续导入时返回真
+    :raises ToolError: 账号不匹配或委托来源无效
+
+    单次调用，仅用于主干解耦，无复用意图
+    """
+    if actor.get("owner") != owner or actor.get("kind") not in {"platform", "oauth", "integration", "whitelist"}:
+        raise ToolError("FORBIDDEN", "导入失败, 原用户委托无效")
+    if actor["kind"] == "whitelist":
+        from applications.user.services.accept_user_service import AcceptUserService
+
+        return await AcceptUserService.token_matches(owner, actor["grant_key"])
+    if actor["kind"] == "oauth":
+        grant = await user_store(0).get("oauth_access", actor["grant_key"])
+        return bool(grant and grant["owner"] == owner and "imports.write" in grant["scopes"])
+    if actor["kind"] == "integration":
+        from .integration_token import integration_allows
+
+        return await integration_allows(actor["grant_key"], owner, "imports.write")
+    return True
+
+
 async def worker_context(owner: int, actor: dict, store: Any, project_id: int) -> ImportContext:
     """按原账号状态、工具授权、平台角色和应用范围核验后台操作。
 
@@ -121,18 +149,11 @@ async def worker_context(owner: int, actor: dict, store: Any, project_id: int) -
     :param store: 归属账号的存储
     :param project_id: 任务项目
     :return: 受限的草稿上下文
+    :raises ToolError: 账号或委托已失效或项目不可见
     """
-    if actor.get("owner") != owner or actor.get("kind") not in {"platform", "oauth", "integration"}:
-        raise ToolError("FORBIDDEN", "导入失败, 原用户委托无效")
-    if actor["kind"] == "oauth":
-        grant = await user_store(0).get("oauth_access", actor["grant_key"])
-        if not grant or grant["owner"] != owner or "imports.write" not in grant["scopes"]:
-            raise ToolError("FORBIDDEN", "导入失败, 原用户的导入委托已失效")
+    if not await _import_grant_valid(owner, actor):
+        raise ToolError("FORBIDDEN", "导入失败, 原用户的导入委托已失效")
     if actor["kind"] == "integration":
-        from .integration_token import integration_allows
-
-        if not await integration_allows(actor["grant_key"], owner, "imports.write"):
-            raise ToolError("FORBIDDEN", "导入失败, 原用户的导入委托已失效")
         user = await User.filter(id=owner, state=0).first()
     else:
         user = await User.filter(id=owner, token_version=actor["token_version"], state__not=1).first()
