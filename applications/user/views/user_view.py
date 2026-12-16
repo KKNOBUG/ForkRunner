@@ -45,8 +45,8 @@ from core.responses import (
     DataBaseStorageResponse,
     UnauthorizedResponse,
 )
-from enums import BuiltinRoleCode
-from services import CTX_USER_ID, AuthControl, create_access_token
+from enums import BuiltinRoleCode, UserType
+from services import CTX_USER_ID, DependAuth, create_access_token
 from services.dependency import load_request_roles
 
 # 公开端点：登录与幂等登出不要求令牌（登出由中间件执行可选认证）
@@ -240,6 +240,10 @@ async def get_user(
             if department_instance:
                 data["dept"] = await department_instance.to_dict(replace_fields={"id": "dept_id"})
         return SuccessResponse(message="查询成功", data=data, total=1)
+    except ParameterException as e:
+        return ParameterResponse(message=str(e.message))
+    except NotFoundException as e:
+        return NotFoundResponse(message=str(e.message))
     except Exception:
         error_message: str = "暂时无法查询用户信息，请稍后重试"
         LOGGER.error(
@@ -268,6 +272,8 @@ async def get_user_by_username(
             return NotFoundResponse(message=f"未找到[username={username}]的用户记录，请稍后重试")
         data: dict = await instance.to_dict(exclude_fields=["password"], replace_fields={"id": "user_id"})
         return SuccessResponse(message="查询成功", data=data, total=1)
+    except ParameterException as e:
+        return ParameterResponse(message=str(e.message))
     except Exception:
         error_message: str = "暂时无法查询用户信息，请稍后重试"
         LOGGER.error(
@@ -329,7 +335,8 @@ async def search_users(
                 "dept_id": dept_id,
             }
         )
-        return SuccessResponse(message="查询成功", data=data, total=total)
+    except ParameterException as e:
+        return ParameterResponse(message=str(e.message))
     except Exception:
         error_message: str = "暂时无法查询用户信息，请稍后重试"
         LOGGER.error(
@@ -374,6 +381,8 @@ async def list_users(
             }
         )
         return SuccessResponse(message="查询成功", data=data, total=total)
+    except ParameterException as e:
+        return ParameterResponse(message=str(e.message))
     except Exception:
         error_message: str = "暂时无法查询用户信息，请稍后重试"
         LOGGER.error(
@@ -413,6 +422,8 @@ async def update_user_password(
             replace_fields={"id": "user_id"}
         )
         return SuccessResponse(message="更新成功", data=data, total=1)
+    except NotFoundException as e:
+        return NotFoundResponse(message=str(e.message))
     except Exception:
         error_message: str = "暂时无法更新用户密码，请稍后重试"
         LOGGER.error(
@@ -438,6 +449,8 @@ async def reset_password(
     try:
         data = await user_crud.reset_password(user_id)
         return SuccessResponse(message="重置成功", data=data, total=1)
+    except NotFoundException as e:
+        return NotFoundResponse(message=str(e.message))
     except NoPermissionException:
         raise
     except Exception:
@@ -466,6 +479,8 @@ async def logout(
     current_user: Optional[User] = getattr(request.state, "current_user", None)
     if current_user is None:
         return SuccessResponse(message="登录已过期，请重新登录", data={}, total=0)
+    if UserType.is_whitelist_user(current_user.user_type):
+        return ForbiddenResponse(message="白名单用户不支持该操作")
     try:
         instance = await user_crud.logout(user_id=int(current_user.id))
         data = await instance.to_dict(
@@ -474,6 +489,8 @@ async def logout(
         )
         LOGGER.info(f"用户[{current_user.username}]登出成功")
         return SuccessResponse(message="登出成功", data=data, total=1)
+    except NotFoundException as e:
+        return NotFoundResponse(message=str(e.message))
     except Exception:
         error_message: str = "暂时无法注销访问令牌，请稍后重试"
         LOGGER.error(
@@ -659,6 +676,8 @@ async def upload_avatar(
     avatar_path: str = f"/static/avatar/{user_id}/{filename}"
     try:
         await user_crud.update_avatar(user_id=user_id, avatar=avatar_path)
+    except NotFoundException as e:
+        return NotFoundResponse(message=str(e.message))
     except Exception:
         error_message: str = "暂时无法更新用户头像，请稍后重试"
         LOGGER.error(
@@ -682,7 +701,7 @@ async def upload_avatar(
 @user_self.post("/get_userinfo", summary="查询当前用户信息", description="查询当前登录用户的基本信息")
 async def get_user_info(
         request: Request,
-        current_user: User = Depends(AuthControl.is_authed),
+        current_user: User = DependAuth,
 ):
     """
     查询当前登录用户信息。
@@ -711,7 +730,7 @@ async def get_user_info(
 @user_self.post("/menu/list", summary="查询当前用户菜单", description="查询当前登录用户的菜单信息")
 async def get_user_menu(
         request: Request,
-        current_user: User = Depends(AuthControl.is_authed),
+        current_user: User = DependAuth,
         menu_crud: MenuCrud = Depends(get_menu_crud),
 ):
     """
@@ -742,7 +761,7 @@ async def get_user_menu(
 @user_self.post("/get_user_routers", summary="查询当前用户路由", description="查询当前登录用户的路由权限")
 async def get_user_routers(
         request: Request,
-        current_user: User = Depends(AuthControl.is_authed),
+        current_user: User = DependAuth,
         router_crud: RouterCrud = Depends(get_router_crud),
 ):
     """

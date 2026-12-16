@@ -8,8 +8,8 @@ from applications.base.dependencies import DependAuditServices
 from applications.base.schemas.audit_schema import AuditBatchDelete, AuditSelect
 from applications.base.services.audit_crud import AuditCrud
 from configure import LOGGER
-from core.exceptions import NotFoundException
-from core.responses import FailureResponse, NotFoundResponse, SuccessResponse
+from core.exceptions import NotFoundException, ParameterException
+from core.responses import FailureResponse, NotFoundResponse, ParameterResponse, SuccessResponse
 from enums import ResourceTag
 
 audit = APIRouter()
@@ -131,6 +131,8 @@ async def get_audit(
         return SuccessResponse(message="查询成功", data=data)
     except NotFoundException as e:
         return NotFoundResponse(message=str(e.message))
+    except ParameterException as e:
+        return ParameterResponse(message=str(e.message))
     except Exception:
         error_message: str = "暂时无法查询审计日志，请稍后重试"
         LOGGER.error(
@@ -227,6 +229,8 @@ async def get_audit_statistics(
     try:
         data = await audit_crud.get_statistics_by_user(user_id=user_id)
         return SuccessResponse(message="统计成功", data=data)
+    except ParameterException as e:
+        return ParameterResponse(message=str(e.message))
     except Exception:
         error_message: str = "暂时无法统计审计日志，请稍后重试"
         LOGGER.error(
@@ -305,6 +309,8 @@ async def delete_audits_by_user(
     try:
         count = await audit_crud.delete_by_user_id(user_id=user_id)
         return SuccessResponse(message="删除成功", data={"affected": count})
+    except ParameterException as e:
+        return ParameterResponse(message=str(e.message))
     except Exception:
         error_message: str = "暂时无法删除用户审计日志，请稍后重试"
         LOGGER.error(
@@ -332,6 +338,8 @@ async def delete_audits_by_time(
     try:
         count = await audit_crud.delete_by_time_range(start_time=start_time, end_time=end_time)
         return SuccessResponse(message="删除成功", data={"deleted": count})
+    except ParameterException as e:
+        return ParameterResponse(message=str(e.message))
     except Exception:
         error_message: str = "暂时无法删除时间范围审计日志，请稍后重试"
         LOGGER.error(

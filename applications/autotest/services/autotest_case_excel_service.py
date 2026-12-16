@@ -48,23 +48,9 @@ __all__ = ["CaseExcelService"]
 class CaseExcelService:
     """公共接口 Excel 业务服务：报文矩阵/脚本模板的导出导入与数据源sheet样式。"""
 
-    # 职责分组：
-    # - 通用样式与文件工具：列宽自适应、数据区样式、导出文件名、用例批量装载
-    # - 通道A 报文矩阵导出：HEAD/BODY JSONPath 矩阵、一个用例对应一个Sheet页、目录页内跳转
-    # - 数据源sheet样式：分区标记黄底、前导'转 quotePrefix（供数据源/性能模块视图复用）
-    # - 通道B 脚本导出：行序列化与往返安全检测、按协议组合选模板并分sheet写入
-    # - 通道C 脚本导入：首sheet布局识别、行解析校验、批量匹配后单事务落库
-
     # ==================== 常量：协议标识与导出样式 ====================
     TCP_PROTOCOL: str = "TCP"
     HTTP_PROTOCOL: str = "HTTP"
-    OPEN_API_PROTOCOL: str = "OPENAPI"
-    PROTOCOL_TYPES = {
-        HTTP_PROTOCOL: AutoTestStepType.HTTP,
-        TCP_PROTOCOL: AutoTestStepType.TCP,
-        OPEN_API_PROTOCOL: AutoTestStepType.OPEN_API,
-    }
-    STEP_PROTOCOLS = {step_type: protocol for protocol, step_type in PROTOCOL_TYPES.items()}
     # 用例数超过该阈值才额外生成“目录”sheet；等于阈值时不生成
     GENERATE_DIRECTORY_THRESHOLD: int = 2
     # Excel 页签名长度上限，超长需截断
@@ -276,7 +262,7 @@ class CaseExcelService:
                 continue
             step = own_steps[0]
             step_type = getattr(step, "step_type", None)
-            if step_type not in (AutoTestStepType.HTTP, AutoTestStepType.TCP, AutoTestStepType.OPEN_API):
+            if step_type not in (AutoTestStepType.HTTP, AutoTestStepType.TCP):
                 invalid.append({"case_id": case_id, "case_name": case_name, "reason": "步骤类型不被允许"})
                 continue
             if getattr(step, "data_source_id", None):
@@ -288,7 +274,7 @@ class CaseExcelService:
                 "case": case,
                 "case_name": case_name,
                 "step": step,
-                "protocol": cls.STEP_PROTOCOLS[step_type],
+                "is_http": step_type == AutoTestStepType.HTTP,
                 "project_name": project_names.get(project_id, ""),
             })
         return valid, invalid
@@ -312,8 +298,6 @@ class CaseExcelService:
         """
         按 parent_step_id 自根向下收集用例自有步骤。
         """
-        # 与步骤树对齐：只统计从根可达的步骤，父步骤缺失的悬空子步骤不计入；
-        # 该服务只消费公共接口的"唯一请求步骤"，无需构建完整树
         roots = [step for step in steps if getattr(step, "parent_step_id", None) is None]
         children: Dict[Any, List[AutoTestStepModel]] = defaultdict(list)
         for step in steps:
@@ -486,7 +470,7 @@ class CaseExcelService:
         :param step: 步骤模型
         :return: [(JSONPath, 值)]
         """
-        # JSON走对象展平、XML走文档序展平、RAW采集模板变量；表单类先映射到具体步骤字段再按键值展平
+        # JSON走对象展平、XML走文档序展平、RAW整体作$.raw；表单类先映射到具体步骤字段再按键值展平
         args = getattr(step, "request_args_type", None)
         if args == AutoTestReqArgsType.JSON:
             body = getattr(step, "request_body", None)
@@ -496,7 +480,7 @@ class CaseExcelService:
             return cls._flatten_xml_to_jsonpath_pairs(text) if text else []
         if args == AutoTestReqArgsType.RAW:
             text = getattr(step, "request_text", None) or ""
-            return list(raw_variable_fields(text).items())
+            return [("$.raw", text)] if text else []
         attr = CaseScriptCodec.FORM_FIELD_BY_ARGS_TYPE.get(cls._enum_val(args))
         return cls._kv_to_pairs(getattr(step, attr, None)) if attr else []
 
@@ -512,7 +496,7 @@ class CaseExcelService:
         loaded, invalid = await cls._load_public_api_cases(case_ids, services)
         valid = [{
             "case_name": item["case_name"],
-            "protocol": item["protocol"],
+            "protocol": cls.HTTP_PROTOCOL if item["is_http"] else cls.TCP_PROTOCOL,
             "project_name": item["project_name"],
             "case_desc": getattr(item["case"], "case_desc", None) or "",
             "created_user": getattr(item["case"], "created_user", None) or "",
@@ -673,8 +657,7 @@ class CaseExcelService:
         rows: List[Dict[str, str]] = []
         for item in loaded:
             case, step = item["case"], item["step"]
-            case_id, case_name, protocol = item["case_id"], item["case_name"], item["protocol"]
-            is_http = protocol != cls.TCP_PROTOCOL
+            case_id, case_name, is_http = item["case_id"], item["case_name"], item["is_http"]
             args = cls._enum_val(getattr(step, "request_args_type", None))
             method = cls._enum_val(getattr(step, "request_method", None))
 
@@ -694,10 +677,7 @@ class CaseExcelService:
             # 可选三列仅在导出开关开启时编码与校验：关闭时不落盘，其往返安全校验一并跳过（不参与导出即无错位风险）
             optional_texts: Dict[str, str] = {}
             if cls.EXPORT_VAR_EXT_ASS:
-                variables = getattr(step, "defined_variables", None)
-                if protocol == cls.OPEN_API_PROTOCOL and isinstance(variables, list):
-                    variables = [item for item in variables if item.get("key") not in RELAY_SECRET_VARIABLES]
-                optional_texts["变量"] = CaseScriptCodec.encode_kv_lines(variables, column="变量", problems=problems)
+                optional_texts["变量"] = CaseScriptCodec.encode_kv_lines(getattr(step, "defined_variables", None), column="变量", problems=problems)
                 problems.extend(CaseScriptCodec.check_extract_roundtrip(getattr(step, "extract_variables", None)))
                 problems.extend(CaseScriptCodec.check_assert_roundtrip(getattr(step, "assert_validators", None)))
                 optional_texts["提取"] = CaseScriptCodec.encode_extract_lines(getattr(step, "extract_variables", None))
@@ -711,7 +691,7 @@ class CaseExcelService:
             row = {
                 "接口名称": case_name,
                 "所属应用": item["project_name"],
-                "协议类型": protocol,
+                "协议类型": cls.HTTP_PROTOCOL if is_http else cls.TCP_PROTOCOL,
                 "接口描述": getattr(case, "case_desc", None) or "",
                 "请求方式": method if is_http else "",
                 "配置名称": config_names.get(str(getattr(step, "request_config_mode", None) or ""), ""),
@@ -757,7 +737,7 @@ class CaseExcelService:
         :return: 填充完成的工作簿
         :raises RuntimeError: 模板缺失、页签缺失、表头不合法或开关开启但模板缺可选列时
         """
-        has_http = any(row.get("协议类型") in (cls.HTTP_PROTOCOL, cls.OPEN_API_PROTOCOL) for row in rows)
+        has_http = any(row.get("协议类型") == cls.HTTP_PROTOCOL for row in rows)
         has_tcp = any(row.get("协议类型") == cls.TCP_PROTOCOL for row in rows)
         template_name = cls.SCRIPT_TEMPLATE_FILES.get((has_http, has_tcp))
         if template_name is None:
@@ -771,8 +751,7 @@ class CaseExcelService:
 
         workbook = load_workbook(template_path)
         for protocol, (sheet_name, columns) in cls.SCRIPT_SHEET_LAYOUTS.items():
-            accepted = (protocol, cls.OPEN_API_PROTOCOL) if protocol == cls.HTTP_PROTOCOL else (protocol,)
-            protocol_rows = [row for row in rows if row.get("协议类型") in accepted]
+            protocol_rows = [row for row in rows if row.get("协议类型") == protocol]
             if not protocol_rows:
                 # 未导出协议的模板页签连同样例行一并移除：导入只读首个sheet，保留会让回导把示例行当成待导入数据
                 if sheet_name in workbook.sheetnames:
@@ -788,7 +767,6 @@ class CaseExcelService:
                     raise RuntimeError(f"脚本模板[{sheet_name}]缺少列{'/'.join(missing)}, 请联系管理员")
                 export_columns = tuple(physical_header)
             else:
-                # 开关关闭仅导出必需列：物理表头长于必需列则删尾(完整模板)，等长则无需删(第三方已删三列的模板)
                 export_columns = required
                 if len(physical_header) > len(required):
                     sheet.delete_cols(len(required) + 1, len(physical_header) - len(required))
@@ -824,7 +802,6 @@ class CaseExcelService:
         required = cls._required_columns(columns)
         optional = set(cls.OPTIONAL_SHEET_COLUMNS)
         tail = header[len(required):]
-        # 合法口径与导入侧一致：必需列按预定义顺序完整在前，可选尾列允许任意子集乃至全部缺省
         if header[: len(required)] != list(required) or len(set(tail)) != len(tail) or not set(tail) <= optional:
             LOGGER.error(f"脚本模板[{sheet_name}]表头与预定义表头不一致: 模板={header}, 预定义={list(columns)}")
             raise RuntimeError(f"脚本模板[{sheet_name}]表头与预定义表头不一致, 请联系管理员")
@@ -878,8 +855,6 @@ class CaseExcelService:
         header = [cls._cell_text(cell.value) for cell in sheet[1][:max_known]]
         while header and not header[-1]:
             header.pop()
-        # 必需列须按预定义顺序完整存在；可选三列允许任意子集、任意顺序出现（缺省视为未提供），
-        # 识别成功返回列名→索引映射，逐行按名取值，避免可选列缺省导致的位置错位
         optional = set(cls.OPTIONAL_SHEET_COLUMNS)
         for protocol, (_, columns) in cls.SCRIPT_SHEET_LAYOUTS.items():
             required = cls._required_columns(columns)
@@ -899,8 +874,6 @@ class CaseExcelService:
         :return: (可落库的TCP帧字段字典, 错误列表)
         """
         errors: List[str] = []
-        # 校验口径与执行引擎 resolve_tcp_frame_config 对齐：报文进制≠不使用时长度位与报文总长度必填；
-        # 报文进制取值与 AutoTestTcpRadix 枚举一致（不使用/10进制/16进制），不再做别名映射
         radix_raw = cells["报文进制"]
         radix = radix_raw or None
         if not radix:
@@ -956,16 +929,14 @@ class CaseExcelService:
         case_name, project_name = cells["接口名称"], cells["所属应用"]
         protocol_raw = cells["协议类型"]
         protocol: Optional[str] = protocol_raw.upper()
-        if protocol == "OPENAI":
-            protocol = cls.OPEN_API_PROTOCOL
         if not case_name:
             errors.append("接口名称不允许为空")
         if not project_name:
             errors.append("所属应用不允许为空")
-        if protocol not in cls.PROTOCOL_TYPES:
+        if protocol not in (cls.HTTP_PROTOCOL, cls.TCP_PROTOCOL):
             errors.append(f"协议类型 {protocol_raw} 不被允许")
             protocol = None
-        elif protocol != sheet_protocol and (protocol, sheet_protocol) != (cls.OPEN_API_PROTOCOL, cls.HTTP_PROTOCOL):
+        elif protocol != sheet_protocol:
             errors.append(f"协议类型 {protocol} 与模板页签不一致, 当前页签仅支持{sheet_protocol}协议")
             protocol = None
         return case_name, project_name, protocol, errors
@@ -1008,7 +979,6 @@ class CaseExcelService:
         """
         case_name, project_name, protocol, errors = cls._validate_row_identity(cells, sheet_protocol)
 
-        # 错误按"身份列 → 协议专属列 → 请求体 → 报文列"顺序收集，与模板列顺序一致，便于用户逐列修正
         if sheet_protocol == cls.HTTP_PROTOCOL:
             method, request_url, header_text, http_errors = cls._validate_http_columns(cells)
             errors.extend(http_errors)
@@ -1020,13 +990,6 @@ class CaseExcelService:
 
         args_type, args_errors = cls._validate_args_type(cells, sheet_protocol)
         errors.extend(args_errors)
-        if protocol == cls.OPEN_API_PROTOCOL:
-            if args_type != AutoTestReqArgsType.JSON.value or method != HTTPMethod.POST.value:
-                errors.append("openApi 协议要求 POST 和 json 请求体")
-            if not request_url.startswith("/") or request_url.startswith("//"):
-                errors.append("openApi 协议要求以 / 开头的业务相对路径")
-            if header_text:
-                errors.append("openApi 协议不支持自定义请求头")
 
         args_ok = (
                 protocol is not None
@@ -1081,18 +1044,17 @@ class CaseExcelService:
         try:
             workbook = load_workbook(io.BytesIO(content), data_only=True)
         except (InvalidFileException, BadZipFile, KeyError, OSError, ValueError) as e:
-            # 第三方解析器对损坏/伪装文件的异常类型不统一，统一转为可读的校验结果，避免接口500
             LOGGER.error(f"解析接口模板工作簿失败: {e}\n{traceback.format_exc()}")
             return [], [{"row": 1, "reason": "模板文件无法解析, 请下载最新接口模板后重试"}]
         if not workbook.sheetnames:
             return [], [{"row": 1, "reason": "模板文件缺少工作表"}]
-        # 仅读取首个sheet（模板填写说明页明确约定）
+
         sheet = workbook[workbook.sheetnames[0]]
         layout = cls._detect_script_sheet_layout(sheet)
         if layout is None:
             return [], [{"row": 1, "reason": "脚本模板表头与预定义表头不一致"}]
-        sheet_protocol, column_index = layout
 
+        sheet_protocol, column_index = layout
         rows: List[Dict[str, Any]] = []
         invalid: List[Dict[str, Any]] = []
         for row_no, excel_row in enumerate(
@@ -1100,10 +1062,6 @@ class CaseExcelService:
                 start=cls.SCRIPT_DATA_START_ROW,
         ):
             cells = {name: cls._cell_text(excel_row[index]) for name, index in column_index.items()}
-            if cells["请求体类型"] == AutoTestReqArgsType.RAW.value:
-                raw_body = excel_row[column_index["请求体"]]
-                if isinstance(raw_body, str):
-                    cells["请求体"] = raw_body
             if not any(cells.values()):
                 continue
             row, errors = cls._parse_script_row(cells, row_no, sheet_protocol)
@@ -1134,12 +1092,10 @@ class CaseExcelService:
         :param item: 解析并匹配完成的行字典
         :return: 步骤创建/更新载荷
         """
-        # HTTP行TCP帧五字段均为None：覆盖更新时顺带清空存量TCP帧配置，避免协议切换后残留脏配置；
-        # 连接方式/编码/HEX开关/响应超时不在模板内，不触碰以保留库内原值
         return {
             "step_name": item["step_name"],
             "step_desc": item["case_desc"] or "",
-            "step_type": cls.PROTOCOL_TYPES[item["protocol"]],
+            "step_type": AutoTestStepType.HTTP if item["protocol"] == cls.HTTP_PROTOCOL else AutoTestStepType.TCP,
             "request_project_id": item["project_id"],
             "request_method": item["request_method"],
             "request_url": item["request_url"],
@@ -1200,7 +1156,6 @@ class CaseExcelService:
         ).all()
         project_ids: Dict[str, int] = {}
         for project in projects:
-            # 名称在库内非唯一，同名多行时取查询结果首条，与逐条查询口径一致
             project_ids.setdefault(project.project_name, project.id)
         return project_ids
 
@@ -1282,7 +1237,6 @@ class CaseExcelService:
         for config in configs:
             if not config["config_mode"]:
                 continue
-            # 名称匹配忽略大小写（与配置创建判重口径一致）；历史数据出现多个标识时由行级校验按歧义拒绝
             key: Tuple[int, str] = (int(config["project_id"]), str(config["config_name"] or "").lower())
             grouped[key].add(str(config["config_mode"]))
         return grouped
@@ -1343,7 +1297,6 @@ class CaseExcelService:
                     elif matched_cases:
                         existing_case = matched_cases[0]
                         root_steps = root_steps_by_case.get(existing_case.id, [])
-                        # 软删接口恢复覆盖时需连同软删步骤一起定位，否则根步骤计数失真
                         if existing_case.state != 1:
                             root_steps = [step for step in root_steps if step.state != 1]
                         if len(root_steps) != 1:
@@ -1376,16 +1329,6 @@ class CaseExcelService:
         async with in_transaction():
             for item in prepared:
                 step_payload = cls._build_import_step_payload(item)
-                if item["protocol"] == cls.OPEN_API_PROTOCOL:
-                    variables = {row["key"]: row for row in (step_payload["defined_variables"] or [])}
-                    existing = item["existing_step"]
-                    if existing and existing.step_type == AutoTestStepType.OPEN_API:
-                        for row in existing.defined_variables or []:
-                            if row["key"] in RELAY_VARIABLES:
-                                variables.setdefault(row["key"], row)
-                    for key in RELAY_VARIABLES:
-                        variables.setdefault(key, {"key": key, "value": "", "desc": ""})
-                    step_payload["defined_variables"] = list(variables.values())
                 if item["existing_case"] is None:
                     new_case = await services.case_curd.create(obj_in={
                         "case_name": item["case_name"],
@@ -1402,7 +1345,6 @@ class CaseExcelService:
                     created += 1
                 else:
                     existing_case = item["existing_case"]
-                    # 覆盖更新显式置空 case_tags 并回写 state=0：模板不含标签列，导入以表格为唯一事实源，软删接口与步骤一并复活
                     await services.case_curd.update(
                         id=existing_case.id,
                         obj_in={
@@ -1433,7 +1375,6 @@ class CaseExcelService:
         pending_rows = [row for row in rows if row["row_no"] not in duplicate_row_nos]
         prepared, match_invalid = await cls._match_import_rows(pending_rows, services, owner_user)
         invalid.extend(match_invalid)
-        # 全有或全无：任一行匹配不合规即整批取消落库，返回不合规明细供用户修正后重试
         if invalid:
             return {}, invalid
 

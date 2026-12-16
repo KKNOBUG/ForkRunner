@@ -59,7 +59,7 @@ class AutoTestLoopMode(StringEnum):
 
 class AutoTestLoopErrorStrategy(StringEnum):
     BREAK = "中断循环"
-    STOP = "停止整个用例执行"
+    STOP = "停止整个脚本执行"
     CONTINUE = "继续下一次循环"
 
 

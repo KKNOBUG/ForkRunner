@@ -17,10 +17,10 @@ from applications.department.schemas.department_schema import (
 )
 from applications.user.models.user_model import User
 from configure import LOGGER
-from configure.global_config import GlobalConfig
+from configure.global_config import GlobalConfig, GLOBAL_CONFIG
 from core.exceptions import DataAlreadyExistsException, NotFoundException, ParameterException
 
-# 部门对外序列化口径: 主键统一为 dept_id(前端树/下拉/表单均按该字段取值)
+# 部门对外序列化口径: 主键统一为dept_id；
 DEPARTMENT_REPLACE_FIELDS: Dict[str, str] = {"id": "dept_id"}
 
 
@@ -155,7 +155,6 @@ class DepartmentCrud(ScaffoldCrud[Department, DepartmentCreate, DepartmentUpdate
         if not targets:
             return
 
-        # parent_id 与 krun_user.dept_id 均无外键约束，物理删除后引用方会指向不存在的部门，只能应用层前置拦截
         target_ids: List[int] = [instance.id for instance in targets]
         child_rows = await self.model.filter(parent_id__in=target_ids, state=0).values("parent_id")
         user_rows = await User.filter(dept_id__in=target_ids, state=0).values("dept_id")
@@ -273,8 +272,8 @@ class DepartmentCrud(ScaffoldCrud[Department, DepartmentCreate, DepartmentUpdate
                     "order": dept.order,
                     "parent_id": dept.parent_id,
                     "state": dept.state,
-                    "created_time": GlobalConfig.format_datetime(dept.created_time, formatter=GlobalConfig.DATETIME_FORMAT2),
-                    "updated_time": GlobalConfig.format_datetime(dept.updated_time, formatter=GlobalConfig.DATETIME_FORMAT2),
+                    "created_time": GlobalConfig.format_datetime(dept.created_time, formatter=GLOBAL_CONFIG.DATETIME_FORMAT2),
+                    "updated_time": GlobalConfig.format_datetime(dept.updated_time, formatter=GLOBAL_CONFIG.DATETIME_FORMAT2),
                     "created_user": dept.created_user,
                     "updated_user": dept.updated_user,
                     "children": build_tree(dept.id),  # 递归构建子部门

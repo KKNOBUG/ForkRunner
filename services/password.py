@@ -8,6 +8,9 @@ from configure import PROJECT_CONFIG
 
 pwd_context = CryptContext(schemes=["argon2"], deprecated="auto")
 
+# 普通用户与白名单用户统一的初始密码
+DEFAULT_RESET_PASSWORD: str = "KFuser01@!"
+
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
     return pwd_context.verify(plain_password, hashed_password)
