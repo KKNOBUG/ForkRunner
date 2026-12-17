@@ -190,6 +190,7 @@ class AutoTestDataBaseType(StringEnum):
     MYSQL = "mysql"
     ORACLE = "oracle"
     TDSQL = "tdsql"
+    POSTGRESQL = "PostgreSql"
 
 
 class AutoTestConfigNodeType(StringEnum):

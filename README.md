@@ -216,7 +216,7 @@ FastAPI 默认的 `/docs` 已关闭（`docs_url=None`），`/redoc` 改挂到 `/
 | 报文处理 | `jsonpath-ng` 1.7.0、`jsonpath` 0.82.2、`lxml` 5.3.0、`xmltodict` 0.14.2、`pyyaml` 6.0.2 | JSONPath/XPath 提取、XML/JSON 报文替换与比对、YAML 解析 |
 | 造数 | `faker` 18.10.1、`xpinyin` 0.7.6 | 虚拟数据生成、中文转拼音 |
 | 日志 / 序列化 | `loguru` 0.7.3、`concurrent-log-handler` 0.9.25、`orjson` 3.10.15 | 日志、跨进程时间轮转、快速 JSON |
-| 数据库客户端 | `oracledb` 3.3.0、`pymysql` 1.1.1、`DBUtils` 3.1.0 | 执行库 Oracle 连接池、脚本/同步访问 MySQL |
+| 数据库客户端 | `oracledb` 3.3.0、`asyncpg` 0.32.0、`pymysql` 1.1.1 | 执行库 Oracle / PostgreSQL 连接池、脚本/同步访问 MySQL |
 | AI | `claude-agent-sdk` 0.2.96、`json_repair` 0.63.4 | 智能数据生成、枚举抽取结果的 JSON 修复 |
 
 > `croniter`、`tenacity`、`jsonschema`、`dictdiffer`、`mcp`、`sse-starlette` 等在当前代码中未被直接 import（预留或由第三方包间接依赖），不要基于它们写新逻辑；`uvloop` 由 uvicorn 自动启用，属于实际生效的依赖。
