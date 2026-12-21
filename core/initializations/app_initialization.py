@@ -254,6 +254,7 @@ def register_routers(app: FastAPI) -> None:
     from applications.user.views.user_view import user_public, user_self, user_secure
     from applications.toolbox.views import toolbox
     from applications.autotest.views import autotest, autotest_public
+    from applications.mcp.views import register_mcp_routers
     from applications.data_generation.views import data_generation
     from services import DependAuth, DependLoginUser, DependPermission, DependSuperUser
 
@@ -271,5 +272,6 @@ def register_routers(app: FastAPI) -> None:
     app.include_router(router=dept, prefix="/yk/dept", tags=[ResourceTag.DEPT.desc], dependencies=[DependPermission])
     app.include_router(router=toolbox, prefix="/yk/toolbox", tags=["便捷工具:工具箱"], dependencies=[DependPermission])
     app.include_router(router=autotest, prefix="/yk/autotest", dependencies=[DependPermission])
+    register_mcp_routers(app)
     app.include_router(router=autotest_public, prefix="/yk/autotest")
     app.include_router(router=data_generation, prefix="/yk/autotest", dependencies=[DependPermission])

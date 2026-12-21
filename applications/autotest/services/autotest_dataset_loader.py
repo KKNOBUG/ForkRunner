@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
+from applications.mcp.runtime.execution import FROZEN_SCENES
 from applications.autotest.services.autotest_data_source_crud import AutoTestDataSourceCrud
 from applications.autotest.services.autotest_data_source_parser import DataSourceMatrixParser
 
@@ -60,6 +61,9 @@ class DatasetLoader:
         :return: _acquire_dataset_payload结构；不满足加载条件或查无数据时返回None
         """
         # 仅当dataset_name与step_code均非空、且不处于引用公共脚本链时加载；查无记录或非dict时返回None
+        frozen = FROZEN_SCENES.get()
+        if frozen is not None:
+            return frozen.get((case_id, step_code, dataset_name))
         if not (dataset_name and step_code and not executing_quote_case_id):
             return None
 

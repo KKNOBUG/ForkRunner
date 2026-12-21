@@ -6,9 +6,10 @@ from typing import List, Dict, Any, Literal
 from urllib.parse import quote_plus
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, SecretStr, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import SettingsConfigDict
 from typing_extensions import Self
 
+from applications.mcp.settings import MCPSettings
 from common import FileUtils, ShellUtils
 
 _PROJECT_ROOT: str = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
@@ -43,7 +44,7 @@ class EnumAIModelConfig(BaseModel):
         return self
 
 
-class ProjectConfig(BaseSettings):
+class ProjectConfig(MCPSettings):
     """加载项目环境配置，校验启动依赖并为数据库、缓存和任务服务组装连接参数。"""
 
     model_config = SettingsConfigDict(

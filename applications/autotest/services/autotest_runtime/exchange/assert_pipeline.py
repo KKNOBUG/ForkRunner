@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 
+from applications.mcp.runtime.exchange import resolve_matrix_expectations
 from applications.autotest.schemas.autotest_step_schema import StepAssertValidatorItem
 from applications.autotest.services.autotest_runtime.datagram.value_adapter import expand_dataset_special_value
 from applications.autotest.services.autotest_runtime.exchange.assert_compare import AssertionCompare
@@ -62,6 +63,7 @@ class AssertPipeline:
             return validator_results
         if not isinstance(assert_validators, (list, tuple)):
             raise TypeError(f"参数[assert_validators]必须为StepAssertValidatorItem对象，当前: {type(assert_validators).__name__}")
+        assert_validators, _ = resolve_matrix_expectations(assert_validators, None)
         for validator_config in assert_validators:
             if not isinstance(validator_config, StepAssertValidatorItem):
                 raise TypeError(f"参数[assert_validators]子项必须为StepAssertValidatorItem对象，当前: {type(validator_config).__name__}")

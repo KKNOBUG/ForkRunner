@@ -9,6 +9,7 @@ from jsonpath_ng import parse as jsonpath_parse
 
 from applications.autotest.services.autotest_runtime.context import ExchangeContext
 from applications.autotest.services.autotest_runtime.util_kv import KvUtils
+from applications.mcp.runtime.exchange import http_status, is_database_alias
 from common.xpath_utils import XPathUtils
 
 
@@ -327,7 +328,7 @@ class Extractors:
             session_lookup=session_variables_lookup,
         )
         extractor = EXTRACTORS.get(source_key)
-        if extractor is not None:
+        if extractor is not None and not is_database_alias(source_key, ctx):
             return extractor(ctx, expr, range_type_n, index, operation_type)
 
         # 数据库/Redis 请求步骤：source 为「请求」里配置的 variable_name；response_json 为 List[Dict]
@@ -463,6 +464,7 @@ def _register_extractors() -> Dict[str, Callable[..., Any]]:
 
     return {
         # 报文侧：response/request × json/xml/text；映射侧：headers/cookie/form-data；变量池两个别名
+        "response status": http_status,
         "response json": json_side("response"),
         "request json": json_side("request"),
         "response xml": xml_side("response"),

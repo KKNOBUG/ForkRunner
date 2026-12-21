@@ -1,0 +1,1 @@
+../applications/mcp/scripts/scriptrunner_mcp.py

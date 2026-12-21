@@ -14,6 +14,7 @@
 10. [启动Celery Worker服务](#启动celery-worker服务)
 11. [启动Celery Beat服务](#启动celery-beat服务)
 12. [API 接口 summary 编写规范](#api-接口-summary-编写规范)
+13. [ScriptRunner MCP 接入与使用指南](docs/scriptrunner-mcp.md)
 
 ## 技术栈
 | 类别 | 技术组合 | 说明 |

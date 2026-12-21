@@ -16,6 +16,7 @@ __pycache__
 output/logs/*.log
 output/logs/*.lock
 output/logs/*.zip
+output/mcp/
 migrations/models/*.py
 celery_deploy.sh
 fastapi_deploy.sh

@@ -11,6 +11,7 @@ from applications.autotest.schemas.autotest_step_schema import (
     StepVariablesBase,
 )
 from applications.autotest.services.autotest_runtime.exchange.assert_pipeline import AssertPipeline
+from applications.mcp.runtime import exchange
 from applications.autotest.services.autotest_runtime.exchange.extract_pipeline import ExtractPipeline
 
 
@@ -90,6 +91,7 @@ class ExtractAssertPipeline:
 
         # 同一步内断言可能引用刚提取的变量（变量池 / ${name}），须在断言前写入查找表与上下文
         if extract_results_dict:
+            exchange.remove_stale_rows(extract_results_list, session_variables_lookup, extract_variables, finished_variables)
             if session_variables_lookup is not None:
                 session_variables_lookup.update(extract_results_dict)
             # 变量池对象可选实现update_variables；未实现时仅更新查找表，不影响断言取值
@@ -103,6 +105,7 @@ class ExtractAssertPipeline:
                     scope="session_variables",
                 )
 
+        assert_validators, step_struct = exchange.resolve_matrix_expectations(assert_validators, step_struct)
         validator_results = AssertPipeline.run_assert_validators(
             assert_validators=assert_validators or [],
             response_text=response_text,

@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 from typing import Dict, Optional
 
+from applications.mcp.route_policy import READ_ONLY_ROUTES
+
 # ==================== 常量：接口行为类型 ====================
 ACTION_OPS: str = "ops"
 ACTION_READ: str = "read"
@@ -111,6 +113,8 @@ def derive_action(method: Optional[str], path: Optional[str]) -> str:
     method_text: str = str(method or "").upper()
     if method_text == "DELETE":
         return ACTION_DELETE
+    if (method_text, path) in READ_ONLY_ROUTES:
+        return ACTION_READ
     verb: Optional[str] = last_path_verb(path)
     if verb is not None:
         return VERB_ACTIONS[verb]

@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     # 仅类型检查期导入：dependencies 会反向依赖 autotest_step_crud，而后者导入本模块，运行期导入将形成循环依赖
     from applications.autotest.dependencies import AutoTestServices
 
+from applications.mcp.runtime import database, exchange, execution
 from applications.autotest.services.autotest_runtime.raw_text import raw_request_json, render_raw_text
 
 from applications.autotest.services.autotest_runtime.protocol_http import (
@@ -1532,6 +1533,9 @@ class BaseStepExecutor:
             self.context.set_current_step_code(step_code=previous_step_code)
             raise
         try:
+            active_bindings = execution.ACTIVE_BINDINGS.get()
+            if active_bindings is not None:
+                active_bindings.before(self.step_code, self.context)
             await self._execute(result)
         except Exception as e:
             result.success = False
@@ -1548,6 +1552,8 @@ class BaseStepExecutor:
             # 这样，无论本步成功还是失败，调用方拿到的都是同一个 StepExecutionResult，可以统一做 append 和统计。
             # -----------------------------------------------------------------------
         finally:
+            if active_bindings is not None:
+                active_bindings.after(result, self.context)
             try:
                 # 将本步骤的 extract_variables 合并到 session_variables，供后续步骤引用（仅合并提取成功的，避免失败项用 None 覆盖）；
                 # 经提取管线的步骤（HTTP/TCP/DB/Redis/断言/提取）已在管线内即时写回，此处的重写是幂等的
@@ -2253,6 +2259,8 @@ class LoopStepExecutor(BaseStepExecutor):
         :return: 可迭代对象（如 list、dict）；非 JSON 字符串时原样返回
         """
         try:
+            if (fixed := execution.FROZEN_LOOPS.get()) is not None:
+                return execution.loop_source(fixed, self.step_code, self.context)
             # 先整体替换占位符；未定义变量会保留 ${var} 原样，故下面仍需按纯占位符形式补查变量池
             resolved_source = self.context.resolve_placeholders(variables=source, step_code=self.step_code)
             # 如果是字符串且以 ${ 开头，尝试获取变量
@@ -2431,8 +2439,9 @@ class PythonStepExecutor(BaseStepExecutor):
             except Exception as e:
                 raise StepExecutionError(AutoTestToolService.format_step_error_message(step=self.step, exception=e, is_child_step=False)) from e
 
+            cleaned = execution.apply_cleanup(self.step, executive_result, self.context, result)
             session_lookup_extra: Dict[str, Any] = {}
-            if isinstance(executive_result, list) or executive_result:
+            if not cleaned and (isinstance(executive_result, list) or executive_result):
                 try:
                     extract_items, session_lookup_extra = self._pack_python_executive_result(executive_result)
                     result.extract_variables = extract_items
@@ -2722,8 +2731,9 @@ class BaseQuoteCaseStepExecutor(BaseStepExecutor):
             self.context.executing_quote_case_id = quote_case_id
             # 将引用容器步骤ID标记为执行中父级，供被引用用例根步骤明细归属引用容器
             self.context.executing_parent_step_id = self.step_id
+            frozen_ref = execution.frozen_reference(self.step_id, quote_case_id)
             try:
-                quote_case_instance = await database_crud_services.case_curd.get_by_conditions(
+                quote_case_instance = frozen_ref.case if frozen_ref else await database_crud_services.case_curd.get_by_conditions(
                     only_one=True,
                     on_error=True,
                     id=quote_case_id,
@@ -2743,7 +2753,7 @@ class BaseQuoteCaseStepExecutor(BaseStepExecutor):
             )
             quote_case_name: str = quote_case_dict["case_name"]
             try:
-                load = await database_crud_services.step_curd.get_case_tree(case_id=quote_case_id)
+                load = frozen_ref or await database_crud_services.step_curd.get_case_tree(case_id=quote_case_id)
                 quote_roots = load.root_steps
                 if not quote_roots:
                     self.context.log(
@@ -3155,6 +3165,7 @@ class DataBaseStepExecutor(BaseStepExecutor):
         :raises StepExecutionError: database_operates 缺失/非法、执行配置缺失、必填参数为空、extract_variables 类型非法，或提取/断言存在失败项
         :return: None
         """
+        imported = False
         try:
             merge_operates_env_name: Optional[str] = None
             display_config_name: Optional[str] = None
@@ -3180,6 +3191,7 @@ class DataBaseStepExecutor(BaseStepExecutor):
                         f"预期类型: DataBaseOperates\n\t"
                         f"实际类型: {type(db_operate).__name__}"
                     )
+                imported = database.is_imported(db_operate, self.step.step_desc, self.context.case_code)
                 # 每条操作按 operates[i].config_mode 解析执行配置：主机/端口/库名取解析快照，缺失即报错
                 current_op_execute_cfg: ResolvedStepExecuteConfig = self.require_execute_config(
                     label="数据库请求",
@@ -3217,8 +3229,13 @@ class DataBaseStepExecutor(BaseStepExecutor):
                 operate_desc: Optional[str] = db_operate.desc
                 operate_result_count: str = f"{operate_variable_name}_count"
                 try:
-                    # 解析SQL与操作字段中的占位符（variable_name 不参与解析，自动生成的 _count 名以其原值为前缀）
-                    operate_sql_expr: str = self.context.resolve_placeholders(variables=operate_sql_expr, step_code=self.step_code)
+                    if imported:
+                        execute_sql = database.bind_query(
+                            db_operate, current_op_execute_cfg, self.context, mark_extract_variables, db_idx
+                        )
+                    else:
+                        execute_sql = pool_manager.execute_sql
+                        operate_sql_expr = self.context.resolve_placeholders(variables=operate_sql_expr, step_code=self.step_code)
                     operate_project_name: str = self.context.resolve_placeholders(variables=operate_project_name, step_code=self.step_code)
                     operate_database_name: str = self.context.resolve_placeholders(variables=operate_database_name, step_code=self.step_code)
                     if not operate_project_id and operate_project_name.strip():
@@ -3251,7 +3268,7 @@ class DataBaseStepExecutor(BaseStepExecutor):
                         config_host=config_host,
                         config_port=config_port,
                     )
-                    expr_executive_result: Dict[str, Any] = await pool_manager.execute_sql(
+                    expr_executive_result: Dict[str, Any] = await execute_sql(
                         pool=database_pool,
                         sql=operate_sql_expr,
                         result_as_dict=True,
@@ -3316,6 +3333,8 @@ class DataBaseStepExecutor(BaseStepExecutor):
                 except StepExecutionError:
                     raise
                 except Exception as e:
+                    if imported:
+                        raise StepExecutionError(database.query_error(e, self.context, self.step_code)) from None
                     result.success = False
                     result.error = AutoTestToolService.format_step_error_message(
                         step=self.step,
@@ -3386,6 +3405,8 @@ class DataBaseStepExecutor(BaseStepExecutor):
                 session_lookup_extra=session_lookup_extra,
             )
         except StepExecutionError:
+            if imported:
+                result.stop_case_execution = True
             raise
         except Exception as e:
             result.success = False
@@ -3855,9 +3876,9 @@ class HttpStepExecutor(BaseStepExecutor):
                 variables=request_form_urlencoded,
                 step_code=self.step_code
             )
-            request_body = self.context.resolve_placeholders(
-                variables=request_body,
-                step_code=self.step_code
+            request_body = exchange.render_body(
+                request_body, self.step.request_args_type == AutoTestReqArgsType.JSON, self.context,
+                self.context.resolve_placeholders, step_code=self.step_code,
             )
             if is_raw:
                 request_text = render_raw_text(
@@ -3957,7 +3978,7 @@ class HttpStepExecutor(BaseStepExecutor):
                 step_label="HTTP请求",
                 response_text=result.response.get("response_text") if result.response else None,
                 response_json=response_json,
-                response_headers=result.response.get("response_header") if result.response else None,
+                response_headers=exchange.ResponseHeaders.from_response(response, result.response["response_header"]),
                 response_cookies=result.response.get("response_cookie") if result.response else None,
                 request_text=request_text,
                 request_json=request_json_for_extract,

@@ -8,6 +8,7 @@ from typing import Any, Dict, Optional
 from tortoise.timezone import now as tz_now
 
 from applications.autotest.models.autotest_task_model import AutoTestTaskModel
+from applications.mcp.tasks import schedule
 from applications.autotest.services.autotest_step_crud import AutoTestStepCrud
 from applications.autotest.services.autotest_task_crud import AutoTestTaskCrud
 from applications.autotest.services.autotest_task_schedule import (
@@ -58,7 +59,9 @@ async def _run_autotest_task_impl(
         task_id: int,
         report_type: Optional[AutoTestReportType] = None,
         execute_user: Optional[str] = None,
-        batch_code: Optional[str] = None
+        batch_code: Optional[str] = None,
+        scheduled_for: Optional[str] = None,
+        mcp_request: Optional[dict] = None,
 ) -> Dict[str, Any]:
     """
     执行单个自动化任务的核心逻辑，区分手动与扫描触发并写回执行状态。
@@ -70,6 +73,8 @@ async def _run_autotest_task_impl(
     :param report_type: 报告类型；为ASYNC_EXEC或异步执行时根据手动执行处理
     :param execute_user: 手动触发人账号；定时触发时为空，回退取任务维护人(配置即触发)
     :param batch_code: 批次标识代码，可选；外部预生成传入时透传沿用，缺省由批量执行自动生成
+    :param scheduled_for: 受托定时任务的计划触发时刻
+    :param mcp_request: 受托手工任务的授权与批次关联
     :return: 含success、task_id及批次执行汇总的字典
     :raises Exception: 执行过程异常时重新抛出，供Celery on_failure更新记录
     """
@@ -79,6 +84,8 @@ async def _run_autotest_task_impl(
         LOGGER.warning(f"{_LOG_PREFIX}【span_id={span_id}】任务不存在: task_id={task_id}")
         return {"success": False, "error": "任务不存在", "task_id": task_id}
 
+    if schedule.already_dispatched(task, scheduled_for):
+        return {"success": False, "error": "已处理该触发时刻", "task_id": task_id}
     task_code = getattr(task, "task_code", None)
     task_name = getattr(task, "task_name", None)
     # 执行人归因链：手动执行取触发人；调度触发回退维护人(启停调度会刷新维护人，最近操作者即归因对象)
@@ -136,7 +143,10 @@ async def _run_autotest_task_impl(
         task_kwargs = getattr(task, "task_kwargs", None) or {}
         initial_variables = (task_kwargs.get("initial_variables") or []) if isinstance(task_kwargs, dict) else []
         started = datetime.now()
-        result = await AutoTestStepCrud().batch_execute_cases(
+        execute_batch = schedule.delegated_executor(task, execute_user, scheduled_for, mcp_request)
+        if execute_batch is None:
+            execute_batch = AutoTestStepCrud().batch_execute_cases
+        result = await execute_batch(
             case_ids=case_ids,
             report_type=exec_report_type,
             initial_variables=initial_variables,
@@ -213,7 +223,8 @@ async def _scan_and_dispatch_impl() -> Dict[str, Any]:
         try:
             # 到期判定基于任务表达式与 last_execute_time；未到期只记 debug，避免刷屏
             if is_task_due(task):
-                run_autotest_task.apply_async(args=[task.id], __task_id=task.id)
+                if not schedule.dispatch_due(task, run_autotest_task.apply_async):
+                    continue
                 dispatched += 1
                 LOGGER.info(
                     f"{_LOG_PREFIX}【span_id={span_id}】扫描下发: "
@@ -270,6 +281,8 @@ def run_autotest_task(
         report_type: Optional[AutoTestReportType] = None,
         created_user: Optional[str] = None,
         batch_code: Optional[str] = None,
+        scheduled_for: Optional[str] = None,
+        mcp_request: Optional[dict] = None,
 ):
     """
     执行单个自动化任务，由扫描或API触发。
@@ -278,6 +291,8 @@ def run_autotest_task(
     :param report_type: 报告类型(手动异步/调度)
     :param created_user: 触发用户账号(可选)
     :param batch_code: 批次标识代码(可选)；外部预生成传入时沿用，缺省自动生成
+    :param scheduled_for: 调度触发时刻
+    :param mcp_request: 手工执行关联
     :return: 任务执行结果字典（success/task_id/批次汇总）；业务失败不抛异常
     """
     # created_user 随kwargs传到Worker：task_prerun写入执行记录，并回填任务表last_execute_user(定时触发为空时由impl回退维护人)
@@ -286,6 +301,8 @@ def run_autotest_task(
             task_id=task_id,
             report_type=report_type,
             execute_user=created_user,
-            batch_code=batch_code
+            scheduled_for=scheduled_for,
+            mcp_request=mcp_request,
+            batch_code=batch_code,
         )
     )

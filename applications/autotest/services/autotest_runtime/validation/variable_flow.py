@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from enums import AutoTestStepType
+from applications.mcp.runtime import database
 from typing import Any, Dict, List, Set
 
 from applications.autotest.schemas.autotest_step_schema import (
@@ -47,7 +48,9 @@ class VariableFlowValidation:
         # session_variables/defined_variables/extract_variables的key、DB/Redis操作的
         # variable_name及variable_name_count。全树先收集产出再检查引用，不校验先后顺序；
         # 引用收集只递归str/dict/list/tuple，Pydantic模型子项内部字段不深入
+        errors: List[Dict[str, Any]] = []
         produced: Set[str] = set()
+        jdbc_columns: Set[str] = set()
         # 循环结构内置产出：未自定义循环变量名时也视为已定义
         produced.update({"loop_index", "loop_value", "loop_key"})
 
@@ -76,6 +79,7 @@ class VariableFlowValidation:
                 if vn:
                     produced.add(str(vn))
                     produced.add(f"{vn}_count")
+                database.collect_columns(op, step, vn, jdbc_columns, errors)
             for op in (step.redis_operates or []):
                 vn = getattr(op, "variable_name", None) or (op.get("variable_name") if isinstance(op, dict) else None)
                 if vn:
@@ -149,15 +153,13 @@ class VariableFlowValidation:
                 fields["redis_operates"] = step.redis_operates
             return fields
 
-        errors: List[Dict[str, Any]] = []
-
         def _check_refs(step: AutoTestStepTreeUpdateItem) -> None:
             """检查步骤字段中的${var}是否均已产出，未匹配则写入errors。"""
             fields = _step_ref_fields(step)
             for field_name, field_value in fields.items():
                 refs = _collect_refs_in_value(field_value)
                 for ref_name in refs:
-                    if ref_name not in produced:
+                    if ref_name not in produced and not database.is_column_variable(ref_name, jdbc_columns):
                         errors.append({
                             "step_code": step.step_code,
                             "step_name": step.step_name,

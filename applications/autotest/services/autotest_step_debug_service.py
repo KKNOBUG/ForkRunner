@@ -10,6 +10,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import httpx
 import orjson
 
+from applications.mcp.runtime import exchange
 from applications.autotest.services.autotest_runtime.raw_text import raw_request_json, render_raw_text
 from applications.autotest.dependencies import AutoTestServices
 from applications.autotest.schemas.autotest_step_schema import (
@@ -379,6 +380,7 @@ class StepDebugService:
             session_variables_lookup=session_variables_lookup,
             log_callback=log,
         )
+        exchange.remove_stale_rows(extract_results, session_variables_lookup, extract_variables, finished_variables)
         for extract_key, extract_value in extract_data.items():
             finished_variables.append(StepVariablesBase(key=extract_key, value=extract_value, desc=""))
             if sync_extract_into_lookup:
@@ -560,8 +562,9 @@ class StepDebugService:
             value=request_form_file, logger_object=log, finished_variables=finished_variables
         )
         if request_body is not None:
-            request_body = AutoTestToolService.resolve_placeholders(
-                value=request_body, logger_object=log, finished_variables=finished_variables
+            request_body = exchange.render_body(
+                request_body, request_args_type == AutoTestReqArgsType.JSON, finished_variables,
+                AutoTestToolService.resolve_placeholders, logger_object=log, finished_variables=finished_variables,
             )
         if request_text is not None:
             if request_args_type == AutoTestReqArgsType.RAW:
@@ -633,7 +636,7 @@ class StepDebugService:
 
         response_json = None
         response_text = response.text
-        response_headers = dict(response.headers)
+        response_headers = exchange.ResponseHeaders.from_response(response)
         # 非JSON响应按文本回显；response_json保持None，供提取/断言判定数据源类型
         try:
             response_json = response.json()

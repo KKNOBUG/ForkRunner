@@ -59,6 +59,8 @@ class CeleryConfig(BaseSettings):
             exclude_endswith="__.py",
         )
 
+        task_imports.append("applications.mcp.tasks.task_mcp_script_import")
+
         self.CELERY_CONFIG = {
             "broker_url": self.CELERY_BROKER_URL,
             "result_backend": self.CELERY_RESULT_BACKEND,
