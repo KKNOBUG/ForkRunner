@@ -38,7 +38,7 @@ email_validator==2.2.0
 et_xmlfile==2.0.0
 exceptiongroup==1.2.2
 Faker==18.10.1
-fastapi==0.128.0
+fastapi==0.128.8
 frozenlist==1.5.0
 gunicorn==26.0.0
 h11==0.16.0
