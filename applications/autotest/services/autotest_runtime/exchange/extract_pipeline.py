@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
+from applications.mcp.runtime import exchange
 from applications.autotest.schemas.autotest_step_schema import StepExtractVariableItem
 from applications.autotest.services.autotest_runtime.exchange.extractors import Extractors
 
@@ -20,7 +21,6 @@ class ExtractPipeline:
             extract_variables: Sequence[StepExtractVariableItem],
             response_text: Optional[str] = None,
             response_json: Optional[Union[list, dict]] = None,
-            response_status: Optional[int] = None,
             response_headers: Optional[Dict[str, Any]] = None,
             response_cookies: Optional[Dict[str, Any]] = None,
             request_text: Optional[str] = None,
@@ -37,7 +37,6 @@ class ExtractPipeline:
         :param extract_variables: 提取规则列表
         :param response_text: 响应正文
         :param response_json: 响应JSON，或DB/Redis步骤的操作结果列表
-        :param response_status: HTTP响应状态码
         :param response_headers: 响应头
         :param response_cookies: 响应Cookie
         :param request_text: 请求正文
@@ -82,14 +81,14 @@ class ExtractPipeline:
             error_message: str = ""
             extract_value = None
             try:
-                extract_value = Extractors.extract_from_source(
+                extract_value = exchange.extract_value(
+                    Extractors.extract_from_source, name, extract_results_dict, extract_results_list,
                     source=source,
                     expr=expr,
                     range_type=range_type,
                     index=index,
                     response_text=response_text,
                     response_json=response_json,
-                    response_status=response_status,
                     response_headers=response_headers,
                     response_cookies=response_cookies,
                     request_text=request_text,
@@ -100,6 +99,8 @@ class ExtractPipeline:
                     session_variables_lookup=session_variables_lookup,
                     operation_type="变量提取",
                 )
+                if extract_value is exchange.SKIP_EXTRACTION:
+                    continue
                 if log_callback:
                     log_callback(
                         f"【变量提取】成功: \n\t"

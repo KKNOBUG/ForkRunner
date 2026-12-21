@@ -6,9 +6,10 @@ from typing import List, Dict, Any, Literal
 from urllib.parse import quote_plus
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, SecretStr, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import SettingsConfigDict
 from typing_extensions import Self
 
+from applications.mcp.settings import MCPSettings
 from common import FileUtils, ShellUtils
 
 _PROJECT_ROOT: str = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
@@ -43,7 +44,7 @@ class EnumAIModelConfig(BaseModel):
         return self
 
 
-class ProjectConfig(BaseSettings):
+class ProjectConfig(MCPSettings):
     """加载项目环境配置，校验启动依赖并为数据库、缓存和任务服务组装连接参数。"""
 
     model_config = SettingsConfigDict(
@@ -158,14 +159,6 @@ class ProjectConfig(BaseSettings):
     OUTPUT_UPLOAD_DIR: str = os.path.abspath(os.path.join(OUTPUT_DIR, "upload"))
     OUTPUT_MEDIA_DIR: str = os.path.abspath(os.path.join(OUTPUT_DIR, "media"))
     OUTPUT_XLSX_DIR: str = os.path.abspath(os.path.join(OUTPUT_DIR, "xlsx"))
-
-    # MCP门面与平台后端共享按账号隔离的草稿和操作回执。
-    MCP_STATE_PATH: str = os.path.join(OUTPUT_DIR, "mcp", "state.sqlite3")
-    MCP_STORE_BACKEND: Literal["sqlite", "mysql"] = "sqlite"
-    MCP_PLATFORM_URL: str = ""
-    MCP_PUBLIC_URL: str = ""
-    MCP_PLATFORM_TOKEN: SecretStr = SecretStr("")
-    MCP_OAUTH_REDIRECT_URIS: List[str] = []
     SERVICES_DIR: str = os.path.abspath(os.path.join(_PROJECT_ROOT, "services"))
     STATIC_DIR: str = os.path.abspath(os.path.join(_PROJECT_ROOT, "static"))
     STATIC_IMG_DIR: str = os.path.abspath(os.path.join(STATIC_DIR, "avatar"))

@@ -2,14 +2,10 @@
 from __future__ import annotations
 
 from typing import Any, Dict, Optional
-from contextvars import ContextVar
 
+from applications.mcp.runtime.execution import FROZEN_SCENES
 from applications.autotest.services.autotest_data_source_crud import AutoTestDataSourceCrud
 from applications.autotest.services.autotest_data_source_parser import DataSourceMatrixParser
-
-
-# 受托运行按已确认快照读取本轮矩阵，默认值沿用原生数据源加载。
-FROZEN_SCENES: ContextVar[dict | None] = ContextVar("autotest_frozen_scenes", default=None)
 
 
 class DatasetLoader:

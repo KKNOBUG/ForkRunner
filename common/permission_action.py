@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 from typing import Dict, Optional
 
+from applications.mcp.route_policy import READ_ONLY_ROUTES
+
 # ==================== 常量：接口行为类型 ====================
 ACTION_OPS: str = "ops"
 ACTION_READ: str = "read"
@@ -111,8 +113,7 @@ def derive_action(method: Optional[str], path: Optional[str]) -> str:
     method_text: str = str(method or "").upper()
     if method_text == "DELETE":
         return ACTION_DELETE
-    # MCP历史接口查询已创建任务的回执，保留原路径及其只读权限。
-    if method_text == "POST" and path == "/yk/autotest/mcp_runtime/task_created":
+    if (method_text, path) in READ_ONLY_ROUTES:
         return ACTION_READ
     verb: Optional[str] = last_path_verb(path)
     if verb is not None:

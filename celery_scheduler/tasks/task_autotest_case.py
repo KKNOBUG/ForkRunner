@@ -8,7 +8,7 @@ from typing import Any, Dict, Optional
 from tortoise.timezone import now as tz_now
 
 from applications.autotest.models.autotest_task_model import AutoTestTaskModel
-from applications.autotest.mcp.operation_task import DELEGATION, MANAGED, delegated_batch
+from applications.mcp.tasks import schedule
 from applications.autotest.services.autotest_step_crud import AutoTestStepCrud
 from applications.autotest.services.autotest_task_crud import AutoTestTaskCrud
 from applications.autotest.services.autotest_task_schedule import (
@@ -59,9 +59,9 @@ async def _run_autotest_task_impl(
         task_id: int,
         report_type: Optional[AutoTestReportType] = None,
         execute_user: Optional[str] = None,
+        batch_code: Optional[str] = None,
         scheduled_for: Optional[str] = None,
         mcp_request: Optional[dict] = None,
-        batch_code: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     执行单个自动化任务的核心逻辑，区分手动与扫描触发并写回执行状态。
@@ -72,9 +72,9 @@ async def _run_autotest_task_impl(
     :param task_id: 自动化任务主键ID
     :param report_type: 报告类型；为ASYNC_EXEC或异步执行时根据手动执行处理
     :param execute_user: 手动触发人账号；定时触发时为空，回退取任务维护人(配置即触发)
+    :param batch_code: 批次标识代码，可选；外部预生成传入时透传沿用，缺省由批量执行自动生成
     :param scheduled_for: 受托定时任务的计划触发时刻
     :param mcp_request: 受托手工任务的授权与批次关联
-    :param batch_code: 普通任务由外部预生成的批次标识代码
     :return: 含success、task_id及批次执行汇总的字典
     :raises Exception: 执行过程异常时重新抛出，供Celery on_failure更新记录
     """
@@ -84,8 +84,7 @@ async def _run_autotest_task_impl(
         LOGGER.warning(f"{_LOG_PREFIX}【span_id={span_id}】任务不存在: task_id={task_id}")
         return {"success": False, "error": "任务不存在", "task_id": task_id}
 
-    delegation = task.reserve_2.get(DELEGATION) if isinstance(task.reserve_2, dict) else None
-    if delegation and scheduled_for and (delegation.get("last_fire") or "") >= scheduled_for:
+    if schedule.already_dispatched(task, scheduled_for):
         return {"success": False, "error": "已处理该触发时刻", "task_id": task_id}
     task_code = getattr(task, "task_code", None)
     task_name = getattr(task, "task_name", None)
@@ -144,22 +143,20 @@ async def _run_autotest_task_impl(
         task_kwargs = getattr(task, "task_kwargs", None) or {}
         initial_variables = (task_kwargs.get("initial_variables") or []) if isinstance(task_kwargs, dict) else []
         started = datetime.now()
-        if delegation or mcp_request or (isinstance(task.reserve_2, dict) and MANAGED in task.reserve_2):
-            result = await delegated_batch(
-                task, exec_report_type, execute_user, scheduled_for, mcp_request, batch_code=batch_code
-            )
-        else:
-            result = await AutoTestStepCrud().batch_execute_cases(
-                case_ids=case_ids,
-                report_type=exec_report_type,
-                initial_variables=initial_variables,
-                cases_execute_config=cases_execute_config if isinstance(cases_execute_config, dict) else {},
-                task_code=task_code,
-                dataset_enabled=bool(getattr(task, "dataset_enabled", False)),
-                # 执行模式取自任务配置(并行执行/串行执行)：造数依赖类任务配置串行以保持用例先后顺序
-                execute_mode=getattr(task, "task_execute_mode", None),
-                batch_code=batch_code,
-            )
+        execute_batch = schedule.delegated_executor(task, execute_user, scheduled_for, mcp_request)
+        if execute_batch is None:
+            execute_batch = AutoTestStepCrud().batch_execute_cases
+        result = await execute_batch(
+            case_ids=case_ids,
+            report_type=exec_report_type,
+            initial_variables=initial_variables,
+            cases_execute_config=cases_execute_config if isinstance(cases_execute_config, dict) else {},
+            task_code=task_code,
+            dataset_enabled=bool(getattr(task, "dataset_enabled", False)),
+            # 执行模式取自任务配置(并行执行/串行执行)：造数依赖类任务配置串行以保持用例先后顺序
+            execute_mode=getattr(task, "task_execute_mode", None),
+            batch_code=batch_code,
+        )
         elapsed = (datetime.now() - started).total_seconds()
         total_cases = int(result.get("total_cases") or 0)
         success_cases = int(result.get("success_cases") or 0)
@@ -226,15 +223,8 @@ async def _scan_and_dispatch_impl() -> Dict[str, Any]:
         try:
             # 到期判定基于任务表达式与 last_execute_time；未到期只记 debug，避免刷屏
             if is_task_due(task):
-                dispatch_kwargs = {}
-                if isinstance(task.reserve_2, dict) and DELEGATION in task.reserve_2:
-                    from applications.autotest.services.autotest_task_schedule import TaskSchedule
-                    schedule = TaskSchedule.from_expr(task.task_periodic_expr, task.task_schedule_expr)
-                    fire = schedule.prev_fire_time(datetime.now()) if schedule else None
-                    if fire is None:
-                        continue
-                    dispatch_kwargs["scheduled_for"] = fire.isoformat(timespec="seconds")
-                run_autotest_task.apply_async(args=[task.id], kwargs=dispatch_kwargs, __task_id=task.id)
+                if not schedule.dispatch_due(task, run_autotest_task.apply_async):
+                    continue
                 dispatched += 1
                 LOGGER.info(
                     f"{_LOG_PREFIX}【span_id={span_id}】扫描下发: "
@@ -290,9 +280,9 @@ def run_autotest_task(
         task_id: int,
         report_type: Optional[AutoTestReportType] = None,
         created_user: Optional[str] = None,
+        batch_code: Optional[str] = None,
         scheduled_for: Optional[str] = None,
         mcp_request: Optional[dict] = None,
-        batch_code: Optional[str] = None,
 ):
     """
     执行单个自动化任务，由扫描或API触发。
@@ -300,9 +290,9 @@ def run_autotest_task(
     :param task_id: 自动化任务主键ID
     :param report_type: 报告类型(手动异步/调度)
     :param created_user: 触发用户账号(可选)
+    :param batch_code: 批次标识代码(可选)；外部预生成传入时沿用，缺省自动生成
     :param scheduled_for: 调度触发时刻
     :param mcp_request: 手工执行关联
-    :param batch_code: 普通任务由外部预生成的批次标识代码
     :return: 任务执行结果字典（success/task_id/批次汇总）；业务失败不抛异常
     """
     # created_user 随kwargs传到Worker：task_prerun写入执行记录，并回填任务表last_execute_user(定时触发为空时由impl回退维护人)

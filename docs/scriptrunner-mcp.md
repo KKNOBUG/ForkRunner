@@ -8,8 +8,8 @@ ScriptRunner MCP 把平台上的接口、脚本、任务和报告接到支持 MC
 
 | 连接方式 | 工号处理 |
 | --- | --- |
-| 个人 HTTP OAuth | 使用默认的 `applications.autotest.mcp.http:create_app`。能够识别个人账号时免问，不能用工号覆盖平台身份 |
-| 第三方平台共用一个 HTTP 授权账号 | 将下方 Uvicorn 命令的工厂名改成 `applications.autotest.mcp.http:create_shared_app`。支持白名单令牌和 OAuth，逐次追问实际操作人的工号 |
+| 独享白名单账号的 HTTP 连接 | 使用默认的 `applications.mcp.http:create_app`。能够识别个人账号时免问，不能用工号覆盖平台身份 |
+| 第三方平台共用一个 HTTP 授权账号 | 将下方 Uvicorn 命令的工厂名改成 `applications.mcp.http:create_shared_app`。支持白名单 Bearer 和白名单 OAuth，逐次追问实际操作人的工号 |
 | stdio | 默认按无法区分个人处理。只有令牌由个人独享时，才在启动参数中添加 `--personal-account` 免问 |
 
 共享客户端和个人客户端发出的同一份凭证无法自动区分。HTTP 网关未授权时仍返回 401。stdio 缺少有效平台凭证时，填写工号也无法读写平台。使用共享模式时为该连接配置仅具备所需权限的平台账号，避免通过聊天传递凭证。
@@ -37,7 +37,7 @@ ScriptRunner MCP 把平台上的接口、脚本、任务和报告接到支持 MC
   "mcpServers": {
     "scriptrunner": {
       "command": "/Users/shengjie/Coding/ScriptRunner/backend/.venv/bin/python",
-      "args": ["/Users/shengjie/Coding/ScriptRunner/backend/scripts/scriptrunner_mcp.py", "--family", "all"]
+      "args": ["/Users/shengjie/Coding/ScriptRunner/backend/applications/mcp/scripts/scriptrunner_mcp.py", "--family", "all"]
     }
   }
 }
@@ -49,17 +49,53 @@ ScriptRunner MCP 把平台上的接口、脚本、任务和报告接到支持 MC
 
 ### 本机一键启动
 
-在工作区根目录执行 `./start.sh`，前后端、Redis、Celery 和 MCP 网关会一同启动。网关只监听 `127.0.0.1:8520`。默认使用个人 OAuth 授权，多人共用同一个平台授权账号时改用 `./start.sh --mcp-shared`。使用 `./stop.sh` 或在启动终端按 Ctrl+C 一起停止。启动前可用 `./start.sh --check` 检查依赖和端口。网关日志在启动输出所示目录的 `mcp.log`。
+在工作区根目录执行 `./start.sh`，前后端、Redis、Celery 和 MCP 网关会一同启动。网关只监听 `127.0.0.1:8520`。默认按独享账号处理，多人共用同一个平台授权账号时改用 `./start.sh --mcp-shared`。使用 `./stop.sh` 或在启动终端按 Ctrl+C 一起停止。启动前可用 `./start.sh --check` 检查依赖和端口。网关日志在启动输出所示目录的 `mcp.log`。
 
 统一入口为 `http://127.0.0.1:8520/mcp`，服务名为 `ScriptRunner`。一个连接提供 11 个工具，可查询项目，上传 JMX、Python 和附属 CSV，查看转换清单，编辑、验证和保存脚本，执行脚本，管理任务和查询报告。每次调用都按授权范围和平台账号权限校验。
 
 导入返回的 `draft_id` 和 `revision` 可直接用于同一连接的草稿编辑和发布。请先选择已有应用，未指定时按 `PROJECT_REQUIRED` 询问用户。
 
-### Dify 和 Coze
+### 远程连接配置
 
-1. 云端平台和其他机器无法通过自身的 `127.0.0.1` 访问开发机。为网关准备客户端和授权浏览器均可访问的 HTTPS 根域名，通过同机反向代理转发至 `127.0.0.1:8520`，保留原始 Host 和路径。域名需同时转发 MCP、OAuth 发现、注册、授权、令牌及上传页面等路由。仅代理网关端口即可。
-2. 在 `backend/.env` 设置 `MCP_PUBLIC_URL` 为该根地址，不带路径。将客户端实际展示的非回环 OAuth 回调地址逐条填入 `MCP_OAUTH_REDIRECT_URIS` 的 JSON 数组，再启动。只设置根地址不会创建域名或自动开通网络。
-3. 在 [Dify 的工具页](https://docs.dify.ai/en/cloud/use-dify/workspace/tools) 的 MCP 分类添加一个 ScriptRunner 服务，保留 OAuth 动态客户端注册。使用 [Coze 的自定义 MCP](https://docs.coze.cn/mcp) 时，按下方格式填写配置，替换示例域名。若采用[基于 MCP 创建插件](https://docs.coze.cn/guides_create_a_plugin_based_on_mcp)的方式，填写同一个 HTTPS 地址。
+HTTP 网关统一使用平台白名单账号。Dify 可通过 OAuth 授权码和 PKCE S256 在弹窗内授权，支持自定义请求头的客户端可直接发送白名单 Bearer。两种方式都拒绝个人登录 JWT 和旧集成令牌。
+
+为网关准备 Dify 后端、Worker 和授权浏览器都能访问的 HTTPS 根域名，通过同机反向代理转发到 `127.0.0.1:8520`，保留原始 Host、Authorization 和路径。转发整个网关，包括发现、注册、授权、确认表单、令牌、撤销和上传页面。网关须能连接平台账号库和 FastAPI。反向代理不要记录请求体、令牌和回调查询参数。
+
+在 `backend/.env` 配置对外根地址和 Dify 控制台的实际回调地址。以下为同机部署示例，替换域名后重启网关。非回环回调必须逐条精确登记。
+
+```dotenv
+MCP_PLATFORM_URL=http://127.0.0.1:8518
+MCP_PUBLIC_URL=https://mcp.example.com
+MCP_OAUTH_REDIRECT_URIS=["https://dify.example.com/console/api/mcp/oauth/callback"]
+```
+
+### 平台白名单长期令牌
+
+1. 同步平台的 `tbx_accept_user` 表和路由，先部署平台，再更新 MCP 网关和处理导入、调度的 worker。
+2. 管理员调用 `POST /user/accept/create`，提交专用账号 `username`、名称 `alias` 和有效期 `expire_policy`（如 `12个月` 或 `永久有效`）。可用 `role_ids` 指定角色，省略时平台绑定普通用户角色。请按实际需要限制角色和数据范围。
+3. 安全保存返回的 `data.access_token`，按下方任一种方式完成授权。远程连接使用 HTTPS，避免把令牌写入聊天、源码、URL 或日志。
+4. 通过 `tools/list` 验证连接，再用 `get_script_context(kind=projects)` 核对实际可见的应用。平台通过 `GET /yk/autotest/mcp/identity/get` 确认身份与自动化权限。白名单令牌可用于平台接口，业务操作受账号当前角色和数据范围约束，个人中心仍禁止访问。
+
+管理员使用 `POST /user/accept/token_renew` 续签，使用 `POST /user/accept/token_revoke` 撤销，均可传 `user_id` 或 `username`。已有令牌续签后仍有效，撤销后续签会补发新令牌。过期、撤销或停用后，网关返回 401，导入和受托任务在下次核验时停止。补发后需更新连接，并重新授权原有任务。更换账号会切换到新账号的草稿和回执。
+
+### Dify 弹窗授权
+
+1. 在 [Dify 工具页](https://docs.dify.ai/en/self-host/use-dify/workspace/tools) 添加 MCP 服务，填写 `https://mcp.example.com/mcp`。迁移本机连接时保留标识符 `forkrunner`。本机 Docker 环境可继续使用已配置代理的 `http://scripts.sr.internal/mcp`，该地址仅供本机开发。
+2. 清除旧的自定义 `Authorization` 请求头和历史授权，保留动态客户端注册，点击授权。Dify 1.21 省略 `resource` 时，网关对已登记且路径以 `/console/api/mcp/oauth/callback` 结尾的回调自动绑定当前 `/mcp`。显式指定其他资源会被拒绝。
+3. 在 ScriptRunner 弹窗核对客户端、回调、资源地址和申请权限。只粘贴白名单 Token 原文，点击「验证并授权」。浏览器通过一次性授权码返回 Dify。Dify 使用 PKCE 兑换独立访问令牌和刷新令牌。原始白名单 Token 不进入回调和 OAuth 响应。
+4. 刷新工具列表并查询可见项目。共享账号的使用者共用该账号的权限和草稿。建议每个工作区使用独立的最小权限白名单账号。
+
+### 自定义请求头直接访问
+
+在客户端配置同一服务地址和以下请求头，每次访问都携带该请求头。Bearer 后保留一个空格。关闭该连接的 OAuth 自动授权，清除已有 OAuth 凭据以免覆盖请求头。
+
+```http
+Authorization: Bearer <平台白名单Token>
+```
+
+此方式直接使用平台账号的权限和数据范围。仅配置请求头时无需登记 OAuth 回调。
+
+使用 [Coze 自定义 MCP](https://docs.coze.cn/mcp) 或[基于 MCP 创建插件](https://docs.coze.cn/guides_create_a_plugin_based_on_mcp)时，使用同一 HTTPS 地址，在平台的凭据配置中设置请求头。以下地址示例不含令牌。
 
 ```json
 {
@@ -69,33 +105,6 @@ ScriptRunner MCP 把平台上的接口、脚本、任务和报告接到支持 MC
 }
 ```
 
-使用 OAuth 时，客户端需要支持授权码流程、PKCE S256 和对应端点的 `resource` 参数。固定服务连接推荐采用平台白名单令牌。
-
-### 平台白名单长期令牌
-
-1. 同步平台的 `tbx_accept_user` 表和路由，先部署平台，再更新 MCP 网关和处理导入、调度的 worker。
-2. 管理员调用 `POST /user/accept/create`，提交专用账号 `username`、名称 `alias` 和有效期 `expire_policy`（如 `12个月` 或 `永久有效`）。可用 `role_ids` 指定角色，省略时平台绑定普通用户角色。请按实际需要限制角色和数据范围。
-3. 将返回的 `data.access_token` 保存到客户端凭据管理器。HTTP 连接向 `/mcp` 发送 `Authorization: Bearer <白名单访问令牌>`，关闭该连接的 OAuth 自动授权。个人登录令牌不能直接作为 HTTP MCP Bearer 使用。远程连接使用 HTTPS，避免把令牌写入聊天、源码、URL 或日志。
-4. 通过 `tools/list` 验证连接，再用 `get_script_context(kind=projects)` 核对实际可见的应用。平台通过 `GET /yk/autotest/mcp/identity/get` 确认身份与自动化权限。白名单令牌可用于平台接口，业务操作受账号当前角色和数据范围约束，个人中心仍禁止访问。
-
-管理员使用 `POST /user/accept/token_renew` 续签，使用 `POST /user/accept/token_revoke` 撤销，均可传 `user_id` 或 `username`。已有令牌续签后仍有效，撤销后续签会补发新令牌。过期、撤销或停用后，网关返回 401，导入和受托任务在下次核验时停止。补发后需更新连接，并重新授权原有任务。更换账号会切换到新账号的草稿和回执。
-
-### 兼容旧版 MCP 集成令牌
-
-本机 Docker 部署的 Dify 使用 `http://scripts.sr.internal/mcp`，专用代理转发到 `http://127.0.0.1:8520/mcp`。在服务的「请求头」中设置 `Authorization`，值为 `Bearer <集成令牌>`。Bearer 后有一个空格。切换已有 OAuth 连接时需清除该连接旧的 OAuth 凭证，避免刷新工具时覆盖请求头。保留原服务器标识符并刷新工具列表。
-
-由部署管理员在 `backend/` 下运行以下命令。将用户 ID、网关根地址和输出路径换成实际值。按需重复 `--scope`，只有明确需要所有工具权限时才改用 `--all-scopes`。
-
-```bash
-./.venv/bin/python scripts/mcp_token.py create --owner <用户ID> --name dify --origin http://127.0.0.1:8520 --scope scripts.read --scope imports.read --out <私有目录下的新文件>
-./.venv/bin/python scripts/mcp_token.py list
-./.venv/bin/python scripts/mcp_token.py revoke <撤销标识>
-```
-
-集成令牌仅用于 HTTP MCP 入口，没有固定到期时间，独立于个人登录、退出和密码变更。账号停用期间无法使用，重新启用后未撤销的令牌仍可生效。权限以令牌范围和平台账号当前权限的交集为准。更换网关公开地址或部署密钥后需重新签发。网关须能读取平台账号库，涉及外部网络时使用 HTTPS。
-
-服务端状态库仅保存令牌摘要和授权信息。签发命令只向权限为 600 的新文件写入一次明文。请保护该文件，不要把令牌放进聊天、提示词、源码或 URL。轮换时先签发新令牌，更新客户端并验证，再撤销旧令牌。依赖旧令牌的定时任务需先用新连接重新启用，撤销后后台任务和待处理导入会在下一次授权核验时停止。删除明文文件不会自动撤销令牌。
-
 ### 单独启动网关
 
 网关与 FastAPI 平台后端分别运行。网关、平台 API 和执行任务的 worker 应使用同一套 MCP 持久化配置和部署密钥。若已通过一键脚本启动网关，请跳过以下命令。以下是在 `backend/` 下单独运行网关的本机示例。
@@ -103,19 +112,21 @@ ScriptRunner MCP 把平台上的接口、脚本、任务和报告接到支持 MC
 ```bash
 MCP_PUBLIC_URL=http://127.0.0.1:8520 \
 MCP_PLATFORM_URL=http://127.0.0.1:8518 \
-  .venv/bin/python -m uvicorn applications.autotest.mcp.http:create_app \
-  --factory --host 127.0.0.1 --port 8520
+  .venv/bin/python -m uvicorn applications.mcp.http:create_app \
+  --factory --host 127.0.0.1 --port 8520 --no-access-log
 ```
 
-在 Agent 的远程 MCP 设置中，填写 `http://127.0.0.1:8520/mcp`。远程部署把根地址换成对客户端可达的 HTTPS 域名，反向代理保留对应 Host。网关按端点提供 OAuth 受保护资源元数据和 PKCE。核对授权页上的客户端、回调地址、目标服务和权限，在 ScriptRunner 网关输入平台账号和密码并点击「登录并同意授权」。密码只用于调用平台登录接口，网关不保存密码，也不向客户端返回平台凭证。客户端使用非回环回调时，把准确的回调 URI 加到 `MCP_OAUTH_REDIRECT_URIS`。[MCP 授权规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)
+本机连接填写 `http://127.0.0.1:8520/mcp`。远程部署时使用前述 HTTPS 根地址，启动命令不要再覆盖环境中的对外地址。参见 [MCP 授权规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)。
 
-### 账号授权与自动续期
+### 授权续期和旧连接迁移
 
-- 升级时将原有两条 HTTP 连接替换为一个 `/mcp` 连接，重新授权一次，并更新工作流引用的工具。旧地址已移除，旧访问令牌和刷新令牌无法用于新入口。已有草稿和脚本无需迁移。stdio 和附件上传页面仍沿用原有凭证方式。
-- 访问令牌最长有效 30 分钟。支持自动刷新的客户端在需要时换取新令牌，必须同时保存新的单次刷新凭证。授权自首次兑换起最长有效 30 天，续期不延长截止时间，也不能扩大权限或切换端点。
-- 网关加密保存首次登录的账号标识、用户名和令牌版本，每次续期生成短期内部凭证并调用平台核验。正常登录会话自然到期不影响续期。平台注销、修改密码或停用账号后，原委托无法继续调用平台。到期或授权失效后请重新登录授权。
-- 已启用的定时任务继续使用原来的任务授权。撤销旧授权会影响关联调度。如需切换，请用新连接重新启用这些任务并核验后再撤销旧授权。
-- 客户端可向 `/revoke` 提交当前访问令牌或刷新令牌以撤销本次授权。不要把密码、授权链接、令牌或授权码发到聊天中。
+- 升级前等待旧授权下的导入完成，核对依赖旧连接的任务和账号归属。同步更新网关、平台与 Worker。旧 `sr_mcp_` 令牌、旧账号密码或个人令牌签发的 OAuth 凭据及其后台委托失效。使用白名单重新连接，并在核对权限后重新启用相关任务。原有账号的草稿及回执不会自动转移。
+- OAuth 授权和直接 Bearer 均跟随平台白名单令牌的实际有效期。平台令牌永久有效时，授权也可永久有效。续签同一令牌后无需重新授权。旧版白名单 OAuth 连接在原刷新凭据到期前成功刷新一次即可切换到新规则，已过期的连接需要重新授权。
+- OAuth 访问令牌每 30 分钟到期，客户端可自动刷新，须同时保存新的一次性刷新凭据。刷新不能扩大权限。即使访问令牌尚未到期，白名单令牌过期、撤销、补发或账号停用也会阻止访问和刷新。
+- OAuth 状态库保存账号、白名单令牌摘要和授权范围。兑换、续期及每次访问均核验原令牌。通过 `/revoke` 撤销当前 OAuth 访问或刷新令牌可取消该次委托，不影响原白名单令牌直接访问。
+- 后台导入与调度在执行前复核授权、白名单令牌和平台权限。短期访问令牌轮换不影响后台委托。需要停止时请停用任务，或撤销对应授权或平台白名单令牌。
+
+### 网关配置
 
 | 配置 | 用途 |
 |---|---|
@@ -126,7 +137,7 @@ MCP_PLATFORM_URL=http://127.0.0.1:8518 \
 | `MCP_PLATFORM_TOKEN` | stdio 子进程使用的个人平台凭证 |
 | `MCP_OAUTH_REDIRECT_URIS` | 可信远程客户端回调列表，例 `["https://agent.example.org/oauth/callback"]` |
 
-MySQL 模式下，管理员先在配置的平台数据库应用一次建表 SQL，然后在各进程统一配置 `MCP_STORE_BACKEND=mysql`。数据库中保存按用户隔离的修订、操作回执、导入记录及授权元数据。已发布的脚本和任务仍保存在平台原生业务表。切换存储前需要迁移仍在使用的草稿与回执。配置示例与建表语句随仓库提供。[环境配置](../.env.example) · [MySQL 建表 SQL](../scripts/mcp_state.sql)
+MySQL 模式下，管理员先在配置的平台数据库应用一次建表 SQL，然后在各进程统一配置 `MCP_STORE_BACKEND=mysql`。数据库中保存按用户隔离的修订、操作回执、导入记录及授权元数据。已发布的脚本和任务仍保存在平台原生业务表。切换存储前需要迁移仍在使用的草稿与回执。配置示例与建表语句随仓库提供。[环境配置](../.env.example) · [MySQL 建表 SQL](../applications/mcp/scripts/mcp_state.sql)
 
 ## 可以怎样对 Agent 说
 
@@ -251,7 +262,7 @@ JMX 按文件中的测试计划和线程组顺序转换。每个含可转换请�
 完整导入的脚本默认使用 `Jmeter导入` 标签。平台优先复用同一应用「导入来源」分类中的可见标签，也可复用其他分类中唯一的同名标签。缺少时，MCP 在确认发布的事务中按当前账号权限创建或恢复标签。原生上传预览只查询已有标签，缺少时提示先创建或选择标签。
 
 1. 调用 `prepare_script_upload`，传 `action=open`、唯一的 `request_id` 及可选的 `format`。使用 `project_id`、`project_name` 或 `paso` 选择已有应用。重试时复用原请求键。HTTP 网关返回 `upload_page_url`，浏览器使用建立会话的同一平台账号上传。
-2. 能读取用户所选附件的宿主也可使用 `action=upload`，传 `upload_session_id,request_id,files:[{name,content_base64}]`。随后用 `action=get` 取 `main_file_id` 和具名依赖。单文件最多 1 MiB，会话合计 2 MiB，最多一个主件和七个 CSV。
+2. 能读取用户所选附件的宿主也可使用 `action=upload`，传 `upload_session_id,request_id,files:[{name,content_base64}]`。随后用 `action=get` 取 `main_file_id` 和具名依赖。JMX 会话合计最多 8 MiB，Python 会话合计最多 2 MiB，Python 和 CSV 单文件最多 1 MiB，最多一个主件和七个 CSV。
 3. 调用 `start_script_import`，传 `request_id,project_id,file_id`（使用会话返回的项目编号和 `main_file_id`）及 `dependencies`。默认新建独立草稿。只需启用组及其中启用的组件时，在新建 JMX 草稿时传 `enabled_only=true`。用 `get_script_import(import_id)` 分页查看 `mapped/config_needed/changed/unsupported`。返回的 `draft_id/revision` 直接用于编排。只有可确定的语言与控制流子集会被转换。未绑定的公共接口、环境、标签或不支持的处理器会带出位置及影响范围。
 4. 补上传同一来源的依赖时，在下次 `start_script_import` 传入 `target={"draft_id":"…","expected_revision":2}`。平台对照上次转换结果合并，保留用户对其他字段的修改。若版本已变化，或文件与用户改了同一字段，回执会指向单独保留的转换稿。
 5. 在 `publication_defaults` 核对待补的标签及公共接口。完整导入 JMX 使用「Jmeter导入」，显式仅导入启用项及其他来源沿用「AI生成」。显式指定的标签和接口优先。已绑定环境且路径固定的 HTTP 请求按项目、配置、方法和路径匹配公共接口。确认 `save_script` 后，在同一事务中补齐缺失资源并新建脚本。公共接口只登记目标信息，不复制脚本的私有请求头、正文和变量。发布失败时一并回滚本次新增的标签和接口，已有应用和环境配置保持不变。

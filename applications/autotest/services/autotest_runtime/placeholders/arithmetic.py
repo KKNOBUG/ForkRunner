@@ -11,20 +11,10 @@ import orjson
 class PlaceholderArithmetic:
     """占位符场景下的数值判定、表达式拼接与安全算术，基于AST白名单仅数字常量与四则运算。"""
 
-    # 只检查占位符外的文本，函数实参和变量名中的符号不参与算术判定。
+    # 多占位符算术路径的骨架白名单：骨架只允许数字、四则运算符、括号与空白（变量名内的符号不计入骨架）
     RE_ARITHMETIC_ONLY = re.compile(r"^[\d+\-*/().\s]+$")
     # 表达式长度上限：防超长算式拖垮 AST 解析与求值
     MAX_ARITH_EXPR_CHARS = 8192
-
-    @classmethod
-    def is_arithmetic_skeleton(cls, literal: str) -> bool:
-        """判断占位符之外的固定文本是否含有四则运算。
-
-        :param literal: 按顺序拼接的固定片段
-        :return: 含显式运算符且仅由算术字符组成时为真
-        """
-        # 日期和随机串之间的固定数字属于流水号，转成浮点数会丢失前导零和低位数字。
-        return bool(re.search(r"[+\-*/]", literal) and cls.RE_ARITHMETIC_ONLY.fullmatch(literal))
 
     @classmethod
     def is_calculated_numeric(cls, value: Any) -> Optional[float]:
@@ -64,13 +54,30 @@ class PlaceholderArithmetic:
         :param regularly_slots: 占位符匹配与解析结果三元组列表（match, value, failed_content）
         :return: 是否应进入纯算术计算路径
         """
+        # 单占位符：骨架必须含 + - * / 之一，且该占位符的值可转为 float，如 "${n}+1"；
+        # 多占位符：骨架只允许数字、四则运算符、括号与空白，如 "${a}+${b}"
+        if len(regularly_slots) == 1:
+            match, value, failed_content = regularly_slots[0]
+            # 运算符只在占位符之外的骨架文本上判定, 变量名内的-/+等字符不属于算术
+            skeleton = (content[: match.start()] + content[match.end():]).strip()
+            if not skeleton or re.search(r"[+\-*/]", skeleton) is None:
+                return False
+            if value is None:
+                return False
+            try:
+                float(value)
+                return True
+            except ValueError:
+                return False
+
         skeleton_parts: List[str] = []
         pos: int = 0
         for match, value, failed_content in regularly_slots:
             skeleton_parts.append(content[pos: match.start()])
             pos = match.end()
         skeleton_parts.append(content[pos:])
-        return cls.is_arithmetic_skeleton("".join(skeleton_parts))
+        skeleton: str = "".join(skeleton_parts).strip()
+        return bool(skeleton) and bool(cls._RE_ARITHMETIC_ONLY.fullmatch(skeleton))
 
     @classmethod
     def normalize_float(cls, f: float) -> str:
@@ -167,7 +174,7 @@ class PlaceholderArithmetic:
         expr = expr.strip()
         if not expr:
             raise ValueError("计算内容为空")
-        if len(expr) > cls.MAX_ARITH_EXPR_CHARS:
+        if len(expr) > cls._MAX_ARITH_EXPR_CHARS:
             raise ValueError("计算内容过长")
 
         def eval_node(node: ast.expr) -> float:

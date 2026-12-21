@@ -466,7 +466,7 @@ converted 表示选定范围完成转换；partial 表示已有草稿且仍存�
 
 **用户在编辑器中看到的结果。** “下单时填今天的日期，生成一个允许前导零的六位订单码，下单和查询都用它。” 日期字段显示原生表达式 `${generate_datetime(fmt='%Y-%m-%d')}`。订单码在下单前生成一次，变量初值显示 `${generate_random_string(length=6, alphabet='0123456789')}`，两个请求都显示 `${order_code}`。用户若说“每发一次请求都换一个码”，两个请求各自持有函数调用。“六位整数”对应 `generate_random_int(min_=100000, max_=999999)`。已有接口把订单码声明为字符串时直接保留前导零；只有格式或复用意图影响报文且上下文仍有歧义时才提问。
 
-**当前实现。** 后端已有 JMX 上传预览和按线程组生成原生脚本的转换器。提交 `0d4a471b` 已支持在 RAW 正文、Header、Query、URL 编码表单和部分初始变量中识别常用的 `__time`、`__Random`、`__RandomString`、`__UUID`。带名回写、动态参数、URL 主机或路径等位置仍有各自限制。基础预览以 `scripts/issues/summary` 返回，M5 在同一解析服务上构造 MCP 草稿和逐项清单，保留页面上传接口的路径、表单和响应。下表是目标规则，实际开放以已发布的服务及 worker 均支持的规则为准。[JMX 上传预览](../applications/autotest/views/autotest_jmeter_import_view.py) · [JMX 请求转换](../applications/autotest/services/autotest_jmeter_http.py) · [初始变量与作用域](../applications/autotest/services/autotest_jmeter_import.py) · [JMeter 函数转换器](../applications/autotest/services/autotest_jmeter_functions.py)
+**当前实现。** 后端已有 JMX 上传预览和按线程组生成原生脚本的转换器。提交 `0d4a471b` 已支持在 RAW 正文、Header、Query、URL 编码表单和部分初始变量中识别常用的 `__time`、`__Random`、`__RandomString`、`__UUID`。带名回写、动态参数、URL 主机或路径等位置仍有各自限制。基础预览以 `scripts/issues/summary` 返回，M5 在同一解析服务上构造 MCP 草稿和逐项清单，保留页面上传接口的路径、表单和响应。下表是目标规则，实际开放以已发布的服务及 worker 均支持的规则为准。[JMX 上传预览](../applications/mcp/views/autotest_jmeter_import_view.py) · [JMX 请求转换](../applications/mcp/services/autotest_jmeter_http.py) · [初始变量与作用域](../applications/mcp/services/autotest_jmeter_import.py) · [JMeter 函数转换器](../applications/mcp/services/autotest_jmeter_functions.py)
 
 #### 6.4.1 首批可等价转换的写法
 
@@ -532,7 +532,7 @@ JMeter 的 `YMD/HMS/YMDHMS` 等别名可由运行属性覆盖。导入时按源�
 
 统一 MCP 服务发布为 `/mcp`，受保护资源发现地址为 `/.well-known/oauth-protected-resource/mcp`，通过 HTTPS Streamable HTTP 使用官方 SDK，共享 DTO 与版本策略。对外先测试一个固定的协议兼容基线（如 2025-11-25），握手协商版本，按上线里程碑开放工具和能力。MCP 服务、FastAPI 与 Worker 的依赖和发布可以分开，SDK 版本与运行时兼容性在 M1 固定。业务实现建议放在 `applications/autotest` 下的独立 schema、model、service 和 view 中，Celery 任务加入现有 worker 注册。前端接入范围包含当前调试响应交接、复杂树读写、文件交接、发布进度、运行环境选择及链任务的列表和详情。
 
-**授权与凭证。** 当前 FastAPI 中间件读取平台 `token` 请求头。远程 MCP 的授权服务需支持资源元数据发现及授权码流程，公共客户端用 PKCE。网关验证签发者、资源受众、有效期、授权范围与撤销状态，向后端换取绑定同一用户、仅面向后端的短期凭证。对每次调用取三者交集：客户端获准动作、该用户真实路由权限、对象在对应资源族的数据范围。建议分别授权 `scripts.read/scripts.write/scripts.execute/tasks.read/tasks.write/tasks.schedule/imports.read/imports.write/reports.read`。执行或启用操作同时复核底层用例的可执行范围；文件读取、任务详情和报告下钻不因已知 ID 而放宽。授权失败按 HTTP 挑战和状态返回；已授权工具的业务失败再使用 §2 错误包装。[现有中间件](../core/middlewares/auth_middleware.py) · [角色规则](../applications/base/services/permission_rule.py) · [MCP 授权规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)
+**授权与凭证。** 当前 FastAPI 中间件读取平台 `token` 请求头。远程 MCP 支持平台白名单 Bearer 和使用白名单令牌确认的 OAuth 授权码流程，公共客户端用 PKCE。网关在兑换、刷新和调用时核验原白名单令牌及账号状态，OAuth 客户端仅获得绑定当前资源的独立凭据。对每次调用取三者交集：客户端获准动作、该用户真实路由权限、对象在对应资源族的数据范围。建议分别授权 `scripts.read/scripts.write/scripts.execute/tasks.read/tasks.write/tasks.schedule/imports.read/imports.write/reports.read`。执行或启用操作同时复核底层用例的可执行范围；文件读取、任务详情和报告下钻不因已知 ID 而放宽。授权失败按 HTTP 挑战和状态返回；已授权工具的业务失败再使用 §2 错误包装。[现有中间件](../core/middlewares/auth_middleware.py) · [角色规则](../applications/base/services/permission_rule.py) · [MCP 授权规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)
 
 **Agent 接入验收。** 对外提供端点、授权范围及“查脚本 → 运行 → 查报告”的最小调用说明。至少用一个真实 Agent 客户端完成授权、初始化、`tools/list`、`tools/call` 和断线后按 ID 接手；额外用只读授权逐项验证。工具描述明确何时会写库或发真实请求。对仅消费文本结果的客户端提供与结构化结果一致的脱敏标识、问题及分页信息。适配层同时检查 HTTP 状态、后端响应体业务 `code`、`data.is_valid` 和断言结果，分别处理协议、校验与业务执行失败。[MCP 工具规范](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) · [后端响应](../core/responses/http_response.py)
 
@@ -569,7 +569,7 @@ JMeter 的 `YMD/HMS/YMDHMS` 等别名可由运行属性覆盖。导入时按源�
 | 数据流与验证 | [变量流校验](../applications/autotest/services/autotest_runtime/validation/variable_flow.py)、[样例提取](../applications/autotest/services/autotest_runtime/exchange/extract_pipeline.py)、[断言管线](../applications/autotest/services/autotest_runtime/exchange/assert_pipeline.py)、[比较规则](../applications/autotest/services/autotest_runtime/exchange/assert_compare.py) | 匹配与提问、顺序及外部输入校验、样例演算、区分未验证和失败 |
 | 串联、场景与报告 | [单 case 与批次执行](../applications/autotest/services/autotest_step_crud.py)、[执行引擎](../applications/autotest/services/autotest_step_engine.py)、[数据源保存](../applications/autotest/views/autotest_data_source_view.py)、[报告查询](../applications/autotest/views/autotest_report_view.py)、[明细树](../applications/autotest/views/autotest_detail_view.py) | 跨 case 运行与证据定位、变量隔离、编排预设与失败传播。现有 batch 串行把同一份初始变量传给每个 case；session_transfer 只控制同 case 同轮次的数据集之间继承 |
 | 系统函数 | [原生辅助函数](../common/generate_utils.py)、[占位符引擎](../applications/autotest/services/autotest_runtime/placeholders/functions.py)、现有编辑器选择器 | M2 增加函数规则目录、草稿声明及按作用域求值，M5 扩展来源映射及差异清单。读取旧脚本时保留已有原生表达式 |
-| Python/JMX 导入 | [JMX 上传预览](../applications/autotest/views/autotest_jmeter_import_view.py) 和 [转换服务](../applications/autotest/services/autotest_jmeter_import.py) 供页面和 MCP 共用，[Excel 导入](../applications/autotest/views/autotest_case_view.py) 继续服务原模板 | 基于 file_id 的收件、Python AST 适配、JMX 结果转草稿、函数来源与目标清单、任务登记及轮询 |
+| Python/JMX 导入 | [JMX 上传预览](../applications/mcp/views/autotest_jmeter_import_view.py) 和 [转换服务](../applications/mcp/services/autotest_jmeter_import.py) 供页面和 MCP 共用，[Excel 导入](../applications/autotest/views/autotest_case_view.py) 继续服务原模板 | 基于 file_id 的收件、Python AST 适配、JMX 结果转草稿、函数来源与目标清单、任务登记及轮询 |
 
 ## 8. 实施顺序与验收
 

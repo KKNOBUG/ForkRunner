@@ -25,7 +25,6 @@ class ExchangeContext:
     request_form_data: Optional[Dict[str, Any]] = None
     # 变量查找表（defined + session 合并、session 覆盖同名 defined），供提取器/断言按已定义变量取值
     session_lookup: Optional[Dict[str, Any]] = None
-    response_status: Optional[int] = None
 
 
 class ListVariableResolver:

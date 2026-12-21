@@ -1,8 +1,6 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
-from applications.autotest.mcp.operation_json import render_json
-
 import time
 import traceback
 from dataclasses import dataclass
@@ -12,6 +10,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import httpx
 import orjson
 
+from applications.mcp.runtime import exchange
 from applications.autotest.services.autotest_runtime.raw_text import raw_request_json, render_raw_text
 from applications.autotest.dependencies import AutoTestServices
 from applications.autotest.schemas.autotest_step_schema import (
@@ -333,7 +332,6 @@ class StepDebugService:
             log: Callable[[str], None],
             response_text: Optional[str] = None,
             response_json: Optional[Any] = None,
-            response_status: Optional[int] = None,
             response_headers: Optional[Dict[str, Any]] = None,
             response_cookies: Optional[Dict[str, Any]] = None,
             request_text: Optional[str] = None,
@@ -354,7 +352,6 @@ class StepDebugService:
         :param log: 日志回调
         :param response_text: 响应文本
         :param response_json: 响应JSON
-        :param response_status: HTTP响应状态码
         :param response_headers: 响应头
         :param response_cookies: 响应Cookie
         :param request_text: 请求文本
@@ -373,7 +370,6 @@ class StepDebugService:
             extract_variables=extract_variables or [],
             response_text=response_text,
             response_json=response_json,
-            response_status=response_status,
             response_headers=response_headers,
             response_cookies=response_cookies,
             request_text=request_text,
@@ -384,6 +380,7 @@ class StepDebugService:
             session_variables_lookup=session_variables_lookup,
             log_callback=log,
         )
+        exchange.remove_stale_rows(extract_results, session_variables_lookup, extract_variables, finished_variables)
         for extract_key, extract_value in extract_data.items():
             finished_variables.append(StepVariablesBase(key=extract_key, value=extract_value, desc=""))
             if sync_extract_into_lookup:
@@ -396,7 +393,6 @@ class StepDebugService:
             assert_validators=assert_validators or [],
             response_text=response_text,
             response_json=response_json,
-            response_status=response_status,
             response_headers=response_headers,
             response_cookies=response_cookies,
             request_text=request_text,
@@ -566,14 +562,10 @@ class StepDebugService:
             value=request_form_file, logger_object=log, finished_variables=finished_variables
         )
         if request_body is not None:
-            def resolve_body(value: Any) -> Any:
-                """解析请求正文的普通占位符。
-
-                :param value: 正文字段
-                :return: 渲染结果
-                """
-                return AutoTestToolService.resolve_placeholders(value=value, logger_object=log, finished_variables=finished_variables)
-            request_body = render_json(request_body, finished_variables, resolve_body) if request_args_type == AutoTestReqArgsType.JSON else resolve_body(request_body)
+            request_body = exchange.render_body(
+                request_body, request_args_type == AutoTestReqArgsType.JSON, finished_variables,
+                AutoTestToolService.resolve_placeholders, logger_object=log, finished_variables=finished_variables,
+            )
         if request_text is not None:
             if request_args_type == AutoTestReqArgsType.RAW:
                 request_text = render_raw_text(request_text, finished_variables, log)
@@ -644,7 +636,7 @@ class StepDebugService:
 
         response_json = None
         response_text = response.text
-        response_headers = dict(response.headers)
+        response_headers = exchange.ResponseHeaders.from_response(response)
         # 非JSON响应按文本回显；response_json保持None，供提取/断言判定数据源类型
         try:
             response_json = response.json()
@@ -673,7 +665,6 @@ class StepDebugService:
             log=log,
             response_text=response_text,
             response_json=response_json,
-            response_status=response.status_code,
             response_headers=response_headers,
             response_cookies=response_cookies,
             request_text=request_text_for_extract,

@@ -15,6 +15,7 @@ from applications.autotest.services.autotest_runtime.context import coerce_varia
 from applications.autotest.services.autotest_runtime.placeholders.arithmetic import PlaceholderArithmetic
 from applications.autotest.services.autotest_runtime.placeholders.functions import PlaceholderFunctions
 from applications.autotest.services.autotest_runtime.sandbox import UserCodeSandbox
+from applications.mcp.runtime.generators import generate_typed_value, is_imported_text, resolve_generator
 from common.xml_utils import XmlUtils
 
 
@@ -38,6 +39,8 @@ class PlaceholderResolver:
         inner = inner.strip()
         # 只要同时含左右括号即按函数调用处理，不校验是否为合法调用形态，非法形态由函数执行器拒绝
         if "(" in inner and ")" in inner:
+            if (generated := resolve_generator(inner, finished_variables)) is not None:
+                return generated
             return PlaceholderFunctions.execute_func_string_single(inner)
         resolver = coerce_variable_resolver(
             finished_variables=finished_variables,
@@ -92,7 +95,7 @@ class PlaceholderResolver:
                 logger_object(f"【参数替换】获取数据异常: \n\t错误描述: {e}")
                 regularly_slots.append((match, None, match.group(0)))
 
-        if any(failed_content is not None for match, value, failed_content in regularly_slots):
+        if is_imported_text(content, finished_variables) or any(error is not None for _, _, error in regularly_slots):
             return PlaceholderArithmetic.split_placeholders(
                 content=content,
                 regularly_slots=regularly_slots,
@@ -294,15 +297,8 @@ class PlaceholderResolver:
         # dict/list 递归异常或整体异常时记录日志并返回原值，不向上抛异常
         try:
             if isinstance(value, str):
-                if value.startswith("$" + "{mcp_generate_"):
-                    from applications.autotest.mcp.draft_rules import typed_generator
-                    from common.generate_utils import GenerateUtils
-
-                    generated = typed_generator(value)
-                    if generated:
-                        # 结构化数值初始变量直接保留原生结果，供保型JSON字段读取。
-                        function, kwargs = generated
-                        return getattr(GenerateUtils(), function)(**kwargs)
+                if (generated := generate_typed_value(value)) is not None:
+                    return generated
                 if "${" in value and value.startswith(("{", "[")):
                     try:
                         value_json = orjson.loads(value)

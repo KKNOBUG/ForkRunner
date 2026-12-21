@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 
+from applications.mcp.runtime.exchange import resolve_matrix_expectations
 from applications.autotest.schemas.autotest_step_schema import StepAssertValidatorItem
 from applications.autotest.services.autotest_runtime.datagram.value_adapter import expand_dataset_special_value
 from applications.autotest.services.autotest_runtime.exchange.assert_compare import AssertionCompare
@@ -22,7 +23,6 @@ class AssertPipeline:
             assert_validators: Sequence[StepAssertValidatorItem],
             response_text: Optional[str] = None,
             response_json: Optional[Union[list, dict]] = None,
-            response_status: Optional[int] = None,
             response_headers: Optional[Dict[str, Any]] = None,
             response_cookies: Optional[Dict[str, Any]] = None,
             request_text: Optional[str] = None,
@@ -41,7 +41,6 @@ class AssertPipeline:
         :param assert_validators: 断言规则列表
         :param response_text: 响应正文
         :param response_json: 响应JSON，或DB/Redis操作结果列表
-        :param response_status: HTTP响应状态码
         :param response_headers: 响应头
         :param response_cookies: 响应Cookie
         :param request_text: 请求正文
@@ -64,7 +63,6 @@ class AssertPipeline:
             return validator_results
         if not isinstance(assert_validators, (list, tuple)):
             raise TypeError(f"参数[assert_validators]必须为StepAssertValidatorItem对象，当前: {type(assert_validators).__name__}")
-        from applications.autotest.mcp.draft_expectations import resolve_matrix_expectations
         assert_validators, _ = resolve_matrix_expectations(assert_validators, None)
         for validator_config in assert_validators:
             if not isinstance(validator_config, StepAssertValidatorItem):
@@ -93,7 +91,6 @@ class AssertPipeline:
                     index=None,
                     response_text=response_text,
                     response_json=response_json,
-                    response_status=response_status,
                     response_headers=response_headers,
                     response_cookies=response_cookies,
                     request_text=request_text,

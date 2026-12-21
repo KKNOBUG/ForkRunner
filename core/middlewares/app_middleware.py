@@ -9,6 +9,7 @@ from fastapi import Request, Response
 from starlette.datastructures import FormData
 
 from applications.base.models.audit_model import Audit
+from applications.mcp.route_policy import PRIVATE_BODY_PATHS, apply_audit_summary
 from applications.user.models.user_model import User
 from common.permission_action import ACTION_UNKNOWN, AUDITED_ACTIONS, derive_action
 from common.request_context import get_span_id, get_trace_id
@@ -256,8 +257,7 @@ async def logging_middleware(request: Request, call_next):
 
         # JSON请求保留结构并递归脱敏；无法可靠解析的非JSON原文不落审计，避免口令/XML秘密绕过字段级脱敏
         body_text: str = request_body.decode("utf-8", errors="ignore") if isinstance(request_body, bytes) else (request_body or "")
-        if request.url.path == "/yk/autotest/mcp/capture/create":
-            # 用户交接的响应报文只进入短期私有样例，审计记录动作与返回的引用。
+        if request.url.path in PRIVATE_BODY_PATHS:
             body_text = ""
         try:
             masked_body: str = orjson.dumps(_mask_sensitive(orjson.loads(body_text))).decode()
@@ -286,10 +286,7 @@ async def logging_middleware(request: Request, call_next):
                 _response = {}
                 masked_response_body = NON_JSON_CONTENT
             else:
-                # 导入预览的报文和请求头可能含业务凭据，按视图提供的摘要落审计。
-                audit_data = getattr(request.state, "audit_response_data", None)
-                if audit_data is not None:
-                    _response["data"] = audit_data
+                apply_audit_summary(request.state, _response)
                 masked_response_body = orjson.dumps(_mask_sensitive(_response)).decode()
             audit_log["response_code"] = _response.get("code", "") if isinstance(_response, dict) else ""
             response_message = _response.get("message", "") if isinstance(_response, dict) else ""

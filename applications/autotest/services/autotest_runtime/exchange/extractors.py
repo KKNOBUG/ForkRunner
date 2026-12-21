@@ -9,6 +9,7 @@ from jsonpath_ng import parse as jsonpath_parse
 
 from applications.autotest.services.autotest_runtime.context import ExchangeContext
 from applications.autotest.services.autotest_runtime.util_kv import KvUtils
+from applications.mcp.runtime.exchange import http_status, is_database_alias
 from common.xpath_utils import XPathUtils
 
 
@@ -273,7 +274,6 @@ class Extractors:
             index: Optional[Any] = None,
             response_text: Optional[str] = None,
             response_json: Optional[Union[list, dict]] = None,
-            response_status: Optional[int] = None,
             response_headers: Optional[Dict[str, Any]] = None,
             response_cookies: Optional[Dict[str, Any]] = None,
             request_text: Optional[str] = None,
@@ -293,7 +293,6 @@ class Extractors:
         :param index: 多匹配结果列表下标；越界抛ValueError
         :param response_text: 响应正文
         :param response_json: 响应JSON，或DB/Redis操作结果
-        :param response_status: HTTP响应状态码
         :param response_headers: 响应头
         :param response_cookies: 响应Cookie
         :param request_text: 请求正文
@@ -319,7 +318,6 @@ class Extractors:
         ctx = ExchangeContext(
             response_text=response_text,
             response_json=response_json,
-            response_status=response_status,
             response_headers=response_headers,
             response_cookies=response_cookies,
             request_text=request_text,
@@ -330,9 +328,7 @@ class Extractors:
             session_lookup=session_variables_lookup,
         )
         extractor = EXTRACTORS.get(source_key)
-        # 数据库步骤可用自定义变量作来源，仅在有 HTTP 状态时占用同名数据源。
-        database_status_alias = source_key == "response status" and response_status is None and isinstance(response_json, list)
-        if extractor is not None and not database_status_alias:
+        if extractor is not None and not is_database_alias(source_key, ctx):
             return extractor(ctx, expr, range_type_n, index, operation_type)
 
         # 数据库/Redis 请求步骤：source 为「请求」里配置的 variable_name；response_json 为 List[Dict]
@@ -449,23 +445,6 @@ def _register_extractors() -> Dict[str, Callable[..., Any]]:
             )
 
         return _run
-
-    def http_status(ctx: ExchangeContext, expr: Optional[str], range_type: str, index: Any, operation_type: str) -> int:
-        """读取当前HTTP交换的整数状态码。
-
-        :param ctx: 本次请求响应交换
-        :param expr: 状态码根表达式
-        :param range_type: 提取范围
-        :param index: 提取下标
-        :param operation_type: 操作名
-        :return: HTTP响应状态码
-        :raises ValueError: 状态码缺失或表达式无效
-        """
-        if ctx.response_status is None:
-            raise ValueError(f"【{operation_type}】缺少HTTP响应状态码")
-        if expr != "$" or index is not None:
-            raise ValueError(f"【{operation_type}】HTTP状态码表达式须为$且不可指定下标")
-        return ctx.response_status
 
     def session_vars(ctx: ExchangeContext, expr: Optional[str], range_type: str, index: Any, operation_type: str) -> Any:
         """从变量池session_lookup根据JSONPath取值。"""
