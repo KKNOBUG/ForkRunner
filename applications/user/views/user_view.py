@@ -335,6 +335,7 @@ async def search_users(
                 "dept_id": dept_id,
             }
         )
+        return SuccessResponse(message="查询成功", data=data, total=total)
     except ParameterException as e:
         return ParameterResponse(message=str(e.message))
     except Exception:
