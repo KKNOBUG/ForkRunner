@@ -9,13 +9,15 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+from copy import copy
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 from openpyxl.cell.cell import Cell
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.worksheet import Worksheet
 
 from applications.data_generation.models.autotest_data_generate_result_model import AutoTestDataGenerateResultModel
 from applications.data_generation.models.autotest_data_generate_task_model import AutoTestDataGenerateTaskModel
@@ -25,6 +27,10 @@ from applications.data_generation.services.autotest_data_generate_result_utils i
 from celery_scheduler.celery_task_contract import path_to_storage_key
 from configure import PROJECT_CONFIG
 from core.exceptions import ParameterException
+
+
+_CASE_STEPS = "1、按照描述发送请求接口\n2、校验响应报文"
+_EXPECTED_RESPONSES = {"正": "接口响应成功", "反": "接口响应失败"}
 
 
 @dataclass(frozen=True)
@@ -81,6 +87,92 @@ def _normalize_results(results: Sequence[Any]) -> List[Dict[str, Any]]:
             normalized_data[path] = raw_value
         normalized.append({"scene_name": name, "scenario_data": normalized_data})
     return normalized
+
+
+def _parse_scene_name(scene_name: str) -> tuple[str, str]:
+    """拆出常规场景开头的正反标记，保留字段名括号及完整校验描述。
+
+    :param scene_name: 第一张表中的原始场景名，包括基准场景和字段异常提示。
+    :return: 案例显示用的场景名和正反标记，正交易场景为正，其他无标记行返回空标记。
+    """
+    if scene_name.startswith(("[正]", "[反]")):
+        return scene_name[3:], scene_name[1]
+    return scene_name, "正" if scene_name == "正交易场景" else ""
+
+
+def _copy_test_case_header(sheet: Worksheet) -> None:
+    """从案例模版的测试案例页或首个工作表复制首行及格式，未部署模版时保留空首行。
+
+    :param sheet: 新建的测试案例页，仅写入表头、首行合并范围、行高和列宽。
+    :raises OSError: 模版存在但无法读取。
+    """
+    path = os.path.join(PROJECT_CONFIG.OUTPUT_TEMPLATE_DIR, "案例模版.xlsx")
+    if not os.path.isfile(path):
+        return
+    template = load_workbook(path, keep_links=False)
+    try:
+        source = template["测试案例"] if "测试案例" in template.sheetnames else template.worksheets[0]
+        sheet.row_dimensions[1].height = source.row_dimensions[1].height
+        for dimension in source.column_dimensions.values():
+            for column in range(dimension.min, dimension.max + 1):
+                sheet.column_dimensions[get_column_letter(column)].width = dimension.width
+        for cell in source[1]:
+            target = sheet.cell(1, cell.column)
+            if isinstance(cell.value, str):
+                _write_cell(target, cell.value)
+            else:
+                target.value = cell.value
+            # 跨工作簿的样式编号不通用，分别复制样式属性。
+            if cell.has_style:
+                target.font = copy(cell.font)
+                target.fill = copy(cell.fill)
+                target.border = copy(cell.border)
+                target.alignment = copy(cell.alignment)
+                target.number_format = cell.number_format
+                target.protection = copy(cell.protection)
+        for merged in source.merged_cells.ranges:
+            if merged.max_row == 1:
+                sheet.merge_cells(str(merged))
+    finally:
+        template.close()
+
+
+def _write_test_case_sheet(
+        workbook: Workbook,
+        results: Sequence[AutoTestDataGenerateResultModel],
+        context: Mapping[str, str],
+) -> None:
+    """在常规工作簿末尾追加测试案例，复制模版表头，从第二行起每个场景写一条案例。
+
+    :param workbook: 已生成测试数据页的工作簿，保存和关闭由导出服务负责。
+    :param results: 与测试数据页相同的有序结果，含不带正反标记的提示行。
+    :param context: 任务提交时保存的脚本步骤名称和脚本所属应用名称。
+    """
+    sheet = workbook.create_sheet("测试案例")
+    for column, width in {"C": 54, "D": 54, "E": 24, "J": 32, "K": 20, "Q": 22}.items():
+        sheet.column_dimensions[column].width = width
+    _copy_test_case_header(sheet)
+    wrapped = Alignment(vertical="center", wrap_text=True)
+    for row, result in enumerate(results, start=2):
+        scene_name, polarity = _parse_scene_name(get_result_value(result, "scene_name"))
+        title = f"[{context['step_name']}][{scene_name}]"
+        sheet.row_dimensions[row].height = 36
+        sheet.cell(row, 2, row - 1)
+        values = {
+            3: title,
+            4: title,
+            5: context["project_name"],
+            6: "中",
+            7: polarity,
+            10: _CASE_STEPS,
+            11: _EXPECTED_RESPONSES.get(polarity, ""),
+            17: "自动化-功能测试",
+        }
+        for column, value in values.items():
+            if value:
+                _write_cell(sheet.cell(row, column), value)
+        for column in (3, 4, 10):
+            sheet.cell(row, column).alignment = wrapped
 
 
 def build_data_generate_workbook(results: Sequence[Any]) -> Workbook:
@@ -163,9 +255,7 @@ def build_data_generate_workbook(results: Sequence[Any]) -> Workbook:
 
 
 class AutoTestDataGenerateExportService:
-    """
-        对外提供生成excel文件功能
-    """
+    """从任务快照和结果重建常规工作簿，管理下载文件并原样发布智能生成的工作簿。"""
 
     def __init__(
             self,
@@ -257,9 +347,12 @@ class AutoTestDataGenerateExportService:
             self,
             task: AutoTestDataGenerateTaskModel,
     ) -> DataGenerateExportFile:
-        """
-            读取数据生成任务的全部测试场景，重新构建excel文件，完全地写入下载目录，最后返回文件定位信息
-            task：AutoTestDataGenerateTaskModel类型，任务模型类
+        """按提交时的案例信息导出常规任务，首次生成和再次下载均原子替换任务文件。
+
+        :param task: 已保存场景的常规任务，历史快照允许缺少案例信息。
+        :return: 导出完成的工作簿名称、路径、存储键和字节数。
+        :raises ParameterException: 场景、文件名或任务标识无效。
+        :raises OSError: 下载目录或工作簿文件读写失败。
         """
         #根据任务表的id查询数据生成结果表的内容
         results: List[AutoTestDataGenerateResultModel] = await self.result_crud.list_by_task_id(task.id)
@@ -275,6 +368,10 @@ class AutoTestDataGenerateExportService:
         target_path = os.path.abspath(os.path.join(output_dir, file_name))
         temp_path: Optional[str] = None
         try:
+            # 旧任务没有提交时的名称快照，保留其原有单表下载格式。
+            context = (task.interface_schema_snapshot or {}).get("case_context")
+            if context:
+                _write_test_case_sheet(workbook, results, context)
             with tempfile.NamedTemporaryFile(
                     mode="wb",
                     prefix=".data_generate_",

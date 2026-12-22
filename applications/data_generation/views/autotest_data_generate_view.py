@@ -12,7 +12,7 @@ import os
 import mimetypes#根据文件名推断下载文件类型
 import traceback#记录完整异常堆栈
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Optional
 from urllib.parse import quote#对下载文件名进行URL编码
 from zoneinfo import ZoneInfo#统一时区
 
@@ -54,6 +54,7 @@ from applications.data_generation.services.autotest_intelligent_task_submission_
     IntelligentTaskSubmissionError,
 )
 from applications.autotest.services.autotest_data_source_service import DataSourceService
+from applications.autotest.services.autotest_project_crud import AutoTestProjectCrud
 from applications.data_generation.services.autotest_interface_document_parser import (
     InterfaceDocumentParseError,
     parse_interface_document,
@@ -73,6 +74,12 @@ from services.file_transfer import FileTransfer
 
 #数据生成模块的路由集合
 autotest_data_generate = APIRouter()
+
+# 案例名称和应用名会写入 XLSX 的 XML 文本节点。
+_CaseDisplayName = Annotated[
+    Optional[str],
+    Form(max_length=255, pattern=r"^[^\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]*$"),
+]
 
 _INTERFACE_TEMPLATE_FILES = {
     AutoTestInterfaceStyle.ESB: "ESB接口文档模板.xlsx",
@@ -182,8 +189,10 @@ async def create_task(
         rule_codes: List[str] = Form(...),
         file: UploadFile = File(..., description="ESB、项目或整合接口文档，仅支持xlsx"),
         services: DataGenerationApiServices = Depends(get_data_generation_api_services),
+        step_name: _CaseDisplayName = None,
+        project_name: _CaseDisplayName = None,
 ):
-    """校验并保存普通生成任务的输入快照，创建任务后投递 Celery。
+    """校验常规任务并保存报文、文档及案例显示信息的快照，创建任务后投递 Celery。
 
     :param case_id: 接口文档所属的测试用例 ID。
     :param step_id: 当前脚本的请求步骤或引用接口步骤 ID。
@@ -192,6 +201,8 @@ async def create_task(
     :param rule_codes: 普通生成任务使用的规则编码列表。
     :param file: 用户上传的 XLSX 接口文档。
     :param services: 提供用例、步骤和任务 CRUD 的接口服务集合。
+    :param step_name: 脚本编辑器中的归属步骤名称，未传时使用已保存的步骤名。
+    :param project_name: 当前脚本所属应用的显示名称，未传时按脚本所属应用 ID 查询。
     :return: 创建结果的 HTTP 响应；解析失败时仍返回已记录的失败任务。
 
     任务创建前发生错误会清理上传文件；投递异常只有在任务已回写失败时
@@ -239,12 +250,27 @@ async def create_task(
         parsed_document = None
         parse_error = None
         try:
-            parsed_document = parse_interface_document(
+            document = parse_interface_document(
                 content,
                 normalized_interface_style.value,
             )
         except InterfaceDocumentParseError as exc:
             parse_error = exc
+        else:
+            # 常规任务下载时会重建工作簿，提交时固定名称可避免改名影响重新导出。
+            application = (project_name or "").strip()
+            if not application and case.case_project:
+                project = await AutoTestProjectCrud().get_by_id(
+                    project_id=case.case_project, state__not=1,
+                )
+                application = project.project_name if project else ""
+            parsed_document = {
+                **document,
+                "case_context": {
+                    "step_name": (step_name or "").strip() or step.step_name,
+                    "project_name": application,
+                },
+            }
 
         destination = os.path.join(
             "autotest_data_generate",
