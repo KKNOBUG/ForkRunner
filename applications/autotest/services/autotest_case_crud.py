@@ -211,6 +211,49 @@ class AutoTestCaseCrud(ScaffoldCrud[AutoTestCaseModel, AutoTestCaseCreate, AutoT
             raise ParameterException(message=error_message)
         return case_tags
 
+    async def create_import_case(
+            self, case_in: AutoTestCaseCreate, owner: str, scope: DataScope,
+    ) -> AutoTestCaseModel:
+        """在导入事务内创建单步骤用例并单独指定归属人。
+
+        :param case_in: 已解析应用和标签的用例
+        :param owner: 公共接口或用户脚本归属人
+        :param scope: 调用账号的用例数据权限
+        :return: 新建或恢复的用例
+        :raises DataAlreadyExistsException: 同名有效用例已存在
+        :raises NoPermissionException: 无权恢复同名记录
+        """
+        existing = await self.get_by_owner(
+            case_project=case_in.case_project,
+            case_name=case_in.case_name,
+            case_type=case_in.case_type,
+            owner_user=owner,
+        )
+        if existing and existing.state != 1:
+            label = "接口" if case_in.case_type == AutoTestCaseType.PUBLIC_API else "脚本"
+            raise DataAlreadyExistsException(message=f"{label}名称重复[{case_in.case_name}]")
+
+        values = case_in.model_dump(exclude={"created_user"})
+        values["case_tags"] = self._normalize_case_tags(case_in.case_type, case_in.case_tags)
+        values.update(owner_user=owner, case_steps=1)
+        if not existing:
+            return await self.create(values)
+        await scope.load_owners([existing.owner_user])
+        if not scope.can_write(existing.owner_user):
+            raise NoPermissionException(message=f"无权恢复已删除记录[{case_in.case_name}]")
+
+        # 已删除的脚本可能仍有数据源；重建时仅保留历史记录，不再参与场景选择。
+        from applications.autotest.services.autotest_step_crud import AutoTestStepCrud
+
+        steps = AutoTestStepCrud()
+        sources = AutoTestDataSourceCrud()
+        step_ids = await steps.model.filter(case_id=existing.id, state=0).values_list("id", flat=True)
+        source_ids = await sources.model.filter(case_id=existing.id, state=0).values_list("id", flat=True)
+        await steps.soft_delete_batch(step_ids)
+        await sources.soft_delete_batch(source_ids)
+        values.update(case_last_time=None, case_state=None)
+        return await self._restore_and_overwrite_case(existing, values)
+
     async def create_case(self, case_in: AutoTestCaseCreate, scope: DataScope) -> AutoTestCaseModel:
         """
         创建用例；同应用同所属人同名且同类型时启用则拒绝，软删同名记录则恢复并覆盖表头，跨类型同名允许。
