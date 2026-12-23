@@ -86,3 +86,5 @@ if __name__ == '__main__':
         log_config=None,
         log_level=None,
     )
+
+    # nohup .venv/bin/python -m uvicorn applications.mcp.http:create_app --factory --host 0.0.0.0 --port 8585 --no-proxy-headers --no-access-log  > /zdhgj/python_projects/fastapi-toolbox-runner/mcp_log.log 2>&1
