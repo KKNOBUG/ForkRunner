@@ -56,8 +56,7 @@ from enums import (
 )
 from services import DataScope
 
-# 支持“显式置空”回写的 JSON 类字段白名单：更新时显式传 null 需回补为 None，
-# 否则 model_dump(exclude_none=True) 会丢弃 null 导致旧值残留（见 ScaffoldCrud.explicit_restored_null_fields）
+# 更新时需显式回补为 None 的 JSON 字段，避免 exclude_none 丢弃 null 后旧值残留
 STEP_CLEARABLE_JSON_FIELDS: Tuple[str, ...] = (
     "request_header", "request_params", "request_form_data", "request_form_urlencoded", "request_form_file", "request_body",
     "session_variables", "defined_variables", "extract_variables", "assert_validators", "database_operates", "redis_operates",
@@ -73,7 +72,6 @@ async def _load_case_dataset_names(case_id: int) -> List[str]:
     :param case_id: 用例主键ID
     :return: 数据场景名称列表；无数据源时返回空列表
     """
-    # 仅统计未软删（state≠1）的数据源，按创建时间升序读取；名称 strip 后过滤空值，同名只保留首次出现
     rows = await AutoTestDataSourceModel.filter(case_id=case_id, state__not=1).order_by("created_time").all()
     merged: List[str] = []
     seen: Set[str] = set()
@@ -150,8 +148,6 @@ def _step_config_reference_requirements(
     :param require_request_mode: 是否要求请求型步骤必须携带标识
     :return: [(config_mode, request_project_id, 报错定位)]
     """
-    # HTTP/TCP 引用单个请求配置：require_request_mode=True 时必填并校验项目归属；
-    # DB/Redis 逐条操作校验 config_mode（operates 未提交时列表为空，自然跳过）
     requirements: List[Tuple[str, Optional[int], str]] = []
     if require_request_mode and step_type in (AutoTestStepType.HTTP, AutoTestStepType.TCP, AutoTestStepType.OPEN_API):
         requirements.append((
@@ -188,8 +184,6 @@ async def _assert_config_mode_references(requirements: List[Tuple[str, Optional[
     """
     if not requirements:
         return
-    # 校验口径：标识须命中 state=0 的配置行；含 APP 节点配置时其所属应用必须与步骤请求应用一致
-    # （request_project_id 为空仅校验存在）；同一标识+同一应用只判定一次，失败汇总一次抛出
     mode_set: List[str] = sorted({mode for mode, _, _ in requirements if mode})
     config_rows: List[Dict[str, Any]] = []
     if mode_set:
@@ -240,8 +234,6 @@ def _collect_tree_config_mode_requirements(
     :param steps: 当前层级的步骤节点列表
     :return: [(config_mode, request_project_id, 报错定位)]
     """
-    # quote_steps 为引用树展示节点、不参与落库，跳过校验；请求型步骤未显式提交引用键时
-    # 沿用库内值，不做校验以避免阻断历史数据的局部更新（前端保存始终回传该字段）
     requirements: List[Tuple[str, Optional[int], str]] = []
     for step in steps or []:
         step_type: Optional[AutoTestStepType] = step.step_type
@@ -268,13 +260,6 @@ def _collect_tree_config_mode_requirements(
 
 class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoTestStepUpdate]):
     """自动化测试步骤的读写入口：单条增删改查、整树保存、引用链展开与用例执行编排。"""
-
-    # 职责边界：
-    # - 步骤无独立归属，读写范围一律跟随父用例（父资源族）收敛，权限判定经 autotest_scope_guard；
-    # - 整树读取递归展开引用用例（quote_steps），并按 branch_index 还原条件分支的 branch_items 结构；
-    # - 整树保存负责结构约束校验、数据源复制与分支差量淘汰；step_no 唯一性留给调用方（步骤树保存视图）
-    #   在整树写完后调 assert_step_no_unique 做终态校验；
-    # - 用例执行负责“执行阶段不持事务、报告与明细单事务落库”的编排，执行细节由步骤引擎承担。
 
     def __init__(self):
         """
@@ -334,7 +319,6 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
         :raises ParameterException: step_id 与 step_code 同时为空
         :raises NotFoundException: 指定记录不存在
         """
-        # 定位失败一律抛异常（内部固定 on_error=True）；是否过滤软删记录由调用方通过 kwargs 传入
         if step_id:
             return await self.get_by_id(step_id=step_id, on_error=True, **kwargs)
         step_code = (step_code or "").strip()
@@ -358,8 +342,6 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
         :raises ParameterException: case_id 与 case_code 同时为空
         :raises NotFoundException: 所属用例不存在；引用用例缺失不抛错，仅置空 quote_case/quote_steps
         """
-        # 结构约定：IF 步骤 branch_items 按 branch_index 分组挂 branch_children（children 恒空）；
-        # 引用壳步骤额外挂 quote_steps/quote_case；无启用步骤时返回单节点 {"case": ...} 供前端空树编辑
         case_crud = AutoTestCaseCrud()
         if case_id:
             case_instance: Optional[AutoTestCaseModel] = await case_crud.get_by_id(case_id=case_id, on_error=True, state__not=1)
@@ -423,11 +405,7 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
             case_dict_cache[target_case_id] = case_dict
             return dict(case_dict)
 
-        # 步骤计数器（引用壳不计数）
-        # direct_steps: 当前用例的根步骤数（parent_step_id 为 None 且非引用壳）
-        # child_steps: 当前用例树内的子步骤数（parent_step_id 不为 None，不含引用链内步骤）
-        # quote_steps: 引用链内被引用用例的步骤数（is_quote=True 时计入）
-        # total_steps: 总步骤数 = direct_steps + child_steps + quote_steps（引用壳本身不计数，实际执行的是被引用步骤）
+        # 步骤计数：引用壳不计数；direct_steps 为根步骤，child_steps 为当前用例子步骤，quote_steps 为引用链内步骤
         step_counter = {
             "direct_steps": 0,
             "child_steps": 0,
@@ -435,9 +413,8 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
             "total_steps": 0
         }
 
-        # 递归构建步骤树
         async def build_step_tree(step: AutoTestStepModel, is_quote: bool = False) -> Dict[str, Any]:
-            """递归构建单步及其子步骤、引用脚本步骤的树形字典并统计各类步骤数量。"""
+            """递归构建单步及其子步骤、引用用例步骤的树形字典并统计各类步骤数量。"""
             # 引用壳步骤不计数：壳本身不执行，实际执行的是被引用用例的内部步骤(quote_steps)，避免双重计数
             if not step.quote_case_id:
                 step_counter["total_steps"] += 1
@@ -448,7 +425,6 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
                 else:
                     step_counter["child_steps"] += 1
 
-            # 获取步骤基本信息(内存序列化, 无DB查询)
             step_dict = await step.to_dict(
                 exclude_fields={
                     "state",
@@ -458,11 +434,10 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
                 },
                 replace_fields={"id": "step_id"}
             )
-            # 获取用例信息（同用例缓存复用，不再逐步骤查库）
+            # 用例信息走缓存，避免逐步骤查询
             if step.case_id:
                 step_dict["case"] = await get_case_dict(step.case_id, on_error=True)
 
-            # 获取子步骤（内存分组读取，递归构建）
             sibling_steps: List[AutoTestStepModel] = children_by_parent.get(step.id, [])
             if step.step_type == AutoTestStepType.IF and step.branch_items:
                 children: List[AutoTestStepModel] = sorted(
@@ -495,7 +470,6 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
                 step_dict["quote_case"] = None
                 return step_dict
 
-            # 获取引用的公共脚本的所有步骤(包含子步骤, 递归构建)
             await ensure_case_steps_loaded(step.quote_case_id)
             quote_case_root_steps: List[AutoTestStepModel] = sorted(
                 roots_by_case.get(step.quote_case_id, []), key=lambda s: s.step_no
@@ -504,13 +478,11 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
             step_dict["quote_case"] = quote_case_dict
             return step_dict
 
-        # 构建所有根步骤的树
         result = []
         for root_id, root_step in enumerate(root_steps, start=1):
             result.append(await build_step_tree(root_step))
 
-        # 用例下没有任何启用步骤时，回退为仅含 case 的单节点结构，
-        # 最终由 case_only_when_no_steps 字段承载，供前端以空树编辑用例本身
+        # 无启用步骤时返回仅含 case 的单节点，供前端空树编辑
         if not result:
             result.append({
                 "case": await case_instance.to_dict(
@@ -526,7 +498,7 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
         meta = StepTreeCounter(**step_counter)
         raw_roots = result
         case_only: Optional[AutoTestCaseUpdate] = None
-        # 单节点且仅含 case 键 → 走“无步骤”分支，避免把用例信息误解析为步骤项
+        # 仅含 case 时按“无步骤”处理，避免误解析为步骤项
         if len(raw_roots) == 1 and isinstance(raw_roots[0], dict) and list(raw_roots[0].keys()) == ["case"]:
             case_only = AutoTestCaseUpdate.model_validate(raw_roots[0]["case"])
             root_models: List[AutoTestStepTreeUpdateItem] = []
@@ -559,8 +531,6 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
             """
             递归返回脱敏后的节点副本且不修改入参。
             """
-            # 清空字段：step_id/step_code/parent_step_id/step_no、data_source_id/data_source_name/data_source_desc；
-            # case 块清空 case_id/case_code；children/branch_children/quote_steps 一并递归处理
             case_block = step.case
             if isinstance(case_block, dict):
                 case_block = {**case_block, "case_id": None, "case_code": None}
@@ -628,8 +598,6 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
         else:
             targets: List[Tuple[Optional[int], Optional[str]]] = [(None, tcd) for tcd in dict.fromkeys(case_codes)]
 
-        # 各用例副本相互独立，并发加载摊薄往返开销；gather 结果与 targets 顺序严格一致；
-        # 任一用例异常立即上抛，不返回部分结果，与批量操作全有或全无口径一致
         copies = await asyncio.gather(*[
             self.get_copy_tree(case_id=target_id, case_code=target_code, scope=scope)
             for target_id, target_code in targets
@@ -663,9 +631,6 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
         else:
             targets: List[Tuple[Optional[int], Optional[str]]] = [(None, tcd) for tcd in dict.fromkeys(case_codes)]
 
-        # 各用例步骤树相互独立，并发加载摊薄往返开销；gather 结果与 targets 顺序严格一致，
-        # 每个用例独立成组（不拍平、不建下标映射），内层结构与/tree接口data完全一致；
-        # 任一用例异常立即上抛，不返回部分结果，与批量操作全有或全无口径一致
         loads = await asyncio.gather(*[
             self.get_case_tree(case_id=target_id, case_code=target_code, scope=scope)
             for target_id, target_code in targets
@@ -701,8 +666,6 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
         :raises ParameterException: case_ids 与 case_codes 同时为空
         :raises NotFoundException: 任一所选用例不存在（首个异常立即上抛，其余并发任务继续执行但结果被丢弃）
         """
-        # 同一用例节点在 details 中连续排列；indexes 记录 case_id→下标区间供前端定位/裁剪；
-        # total_steps 取各用例 step_counter.total_steps 之和（引用壳不计数）
         if not case_ids and not case_codes:
             error_message: str = "参数[case_ids, case_codes]不允许同时为空"
             LOGGER.error(error_message)
@@ -713,10 +676,6 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
         else:
             targets: List[Tuple[Optional[int], Optional[str]]] = [(None, tcd) for tcd in dict.fromkeys(case_codes)]
 
-        # 各用例步骤树相互独立，并发加载以摊薄逐步骤查询的往返开销；
-        # gather 结果与 targets 顺序严格一致，保证拼接顺序稳定；
-        # 任一用例查询异常（如不存在）会立即抛出，其余任务不会被取消（仍在后台跑完，仅结果被丢弃），
-        # 对外表现与串行一致：首个异常上抛，不返回部分结果。
         loads = await asyncio.gather(*[
             self.get_case_tree(case_id=target_id, case_code=target_code, scope=scope)
             for target_id, target_code in targets
@@ -749,7 +708,7 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
             scope: Optional[DataScope] = None,
     ) -> List[int]:
         """
-        从用例步骤树中提取请求类步骤所选用的应用ID集合，升序去重。
+        从用例步骤树中提取步骤所选用的应用ID集合，升序去重。
 
         :param case_id: 用例主键ID，与case_code二选一
         :param case_code: 用例标识代码，与case_id二选一
@@ -757,7 +716,6 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
         :return: 去重后的project_id列表（升序）
         :raises ParameterException: 步骤中的应用ID不是有效整数
         """
-        # 覆盖 HTTP/TCP 步骤的 request_project_id 与 DB/Redis 操作的 project_id；非法ID显式报错不静默跳过
         load = await self.get_case_tree(case_id=case_id, case_code=case_code, scope=scope)
         project_ids: Set[int] = set()
 
@@ -785,7 +743,7 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
 
         def recursive_require_project_ids(step: AutoTestStepTreeUpdateItem) -> None:
             """
-            递归收集HTTP/TCP/DB/Redis步骤上的project_id到外层集合。
+            递归收集HTTP/TCP/OpenAPI/DB/Redis步骤上的project_id到外层集合。
             """
             st_e = _norm_step_type(step.step_type)
             if st_e in (AutoTestStepType.HTTP, AutoTestStepType.TCP, AutoTestStepType.OPEN_API):
@@ -817,8 +775,6 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
         :raises NoPermissionException: 当前用户不在用例的写入范围内（由 assert_case_writable 抛出）
         :raises DataBaseStorageException: 落库冲突（唯一键或外键无效）
         """
-        # 校验顺序：用例存在且可写 → 父步骤存在且同用例 → 引用用例存在性（不限制类型，与 update_step 不同）
-        # → 环境配置引用必填 → 同用例同 step_no 已存在时转为“恢复并更新”（state 置 0，不覆盖原 created_user）
         case_id: int = step_in.case_id
         step_no: int = step_in.step_no
         case_crud = AutoTestCaseCrud()
@@ -882,7 +838,7 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
             instance: AutoTestStepModel = await self.update(id=existing_step.id, obj_in=step_dict)
             return instance
         except IntegrityError as e:
-            # 基类 update 先按主键查询、不存在转 NotFoundException，此处只可能命中落库冲突
+            # 此处只可能命中落库冲突
             error_message: str = "新增步骤信息失败, 步骤数据与现有记录冲突"
             LOGGER.error(
                 f"{error_message}, "
@@ -902,10 +858,6 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
         :raises DataAlreadyExistsException: 同用例下 step_no 重复
         :raises DataBaseStorageException: 父步骤指向自身/成环，或落库冲突
         """
-        # 校验顺序：定位步骤 → 目标用例存在且可写 → step_no 不重复 → 父步骤同用例且不构成环
-        # → 引用用例属于公共家族 → 环境配置引用归属匹配
-        # 显式传 null 的 JSON 字段回补为 None（STEP_CLEARABLE_JSON_FIELDS），避免 exclude_none 导致旧值残留；
-        # 边界：更新字典为空时直接返回原实例，不落库、也不触发用例存在性与写权限校验
         step_id: Optional[int] = step_in.step_id
         step_code: Optional[str] = step_in.step_code
 
@@ -1019,7 +971,7 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
         ))
 
         try:
-            # 基类 update 先按主键查询、不存在转 NotFoundException，此处只捕获落库冲突
+            # 此处只可能命中落库冲突
             instance = await self.update(id=step_id, obj_in=update_dict)
             return instance
         except IntegrityError as e:
@@ -1046,8 +998,6 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
         :return: 删除前的步骤实例快照
         :raises DataAlreadyExistsException: 该步骤仍存在子步骤
         """
-        # 删除后同步硬删该步骤关联的数据源记录与本地文件：清理入口按 step_code 匹配，case_id 仅用于日志定位；
-        # 单条删除为物理删除，软删语义只保留在批量删除与淘汰链路
         if step_id:
             instance = await self.get_by_id(step_id=step_id, on_error=True, state__not=1)
         else:
@@ -1068,7 +1018,6 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
 
         # 单删步骤与单删用例一致为物理删除，软删语义仅保留在批量与淘汰链路
         await instance.delete()
-        # 同步硬删除该步骤关联的数据源
         await AutoTestDataSourceCrud().delete_step_data_sources(case_id=instance.case_id, step_code_list=[instance.step_code])
         return instance
 
@@ -1091,14 +1040,11 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
         :return: 实际软删除的步骤数量
         :raises NotFoundException: step_id/step_code 定位不到步骤
         """
-        # 三种定位方式互斥按优先级判定（step_id/step_code → parent_step_id → case_id），均未提供时直接返回 0；
-        # 实现要点：后序收集待删节点（先子后父）再单次批量软删，省去 N 次更新往返；
-        # 事务边界：收集与软删同事务提交，数据源清理在事务提交后执行
         if exclude_step is None:
             exclude_step = set()
         # 记录本次软删除的步骤，根据用例归类，事务提交后同步清理其数据源
         deleted_by_case: Dict[int, List[str]] = {}
-        # 后序收集待删步骤(先子后父，与原逐条软删顺序一致)，exclude_step仅跳过节点自身
+        # 后序收集待删步骤（先子后父）；exclude_step 仅跳过节点自身
         pending_steps: List[AutoTestStepModel] = []
 
         async def collect_step_and_children(step_instance: AutoTestStepModel) -> None:
@@ -1110,9 +1056,7 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
                 pending_steps.append(step_instance)
 
         async with in_transaction():
-            # 根据参数类型执行不同的删除逻辑
             if step_id is not None or step_code is not None:
-                # 单步骤删除
                 conditions: Dict[str, Any] = {"state__not": 1}
                 if step_id is not None:
                     conditions["id"] = step_id
@@ -1125,7 +1069,6 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
                     await collect_step_and_children(step_instance=step)
 
             elif parent_step_id is not None:
-                # 删除指定父步骤下的所有子步骤
                 existing_steps = await self.model.filter(
                     parent_step_id=parent_step_id,
                     state__not=1
@@ -1136,7 +1079,6 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
                         await collect_step_and_children(step_instance=step)
 
             elif case_id is not None:
-                # 删除指定用例下的所有根步骤（parent_step_id为None的步骤）
                 existing_steps = await self.model.filter(
                     case_id=case_id,
                     parent_step_id__isnull=True,
@@ -1147,7 +1089,6 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
                     if (step.id, step.step_code) not in exclude_step:
                         await collect_step_and_children(step_instance=step)
 
-            # 子树收集完成后单次批量软删，与delete_case的步骤批量软删语义一致
             deleted_count: int = 0
             if pending_steps:
                 await self.soft_delete_batch(ids=[step.id for step in pending_steps])
@@ -1159,7 +1100,7 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
                         f"step_no={step_instance.step_no}, step_code={step_instance.step_code})成功"
                     )
 
-        # 步骤软删除提交后，同步清理对应用例下被删步骤的数据源
+        # 提交后清理被删步骤的数据源
         if deleted_by_case:
             data_source_curd = AutoTestDataSourceCrud()
             for ds_case_id, step_codes in deleted_by_case.items():
@@ -1216,12 +1157,9 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
         :return: None
         :raises ParameterException: 出现引用步骤、数据源绑定或公共接口形态不合法
         """
-        # 校验项：全树不允许引用步骤、不允许绑定数据源；公共接口额外要求有且仅有 1 个 HTTP/TCP 根步骤。
-        # 副作用（非纯校验）：公共接口仅 1 个根步骤时，把该步骤 request_project_id 强制对齐为用例所属应用
-        # （前端已只读锁定，这里兜底 API 直调传入缺失或不一致的值）
         if case_type == AutoTestCaseType.PUBLIC_API:
             cls._validate_public_api_tree(steps_data)
-            # 所属应用自动对齐用例（前端已只读锁定；API 直调无论入参缺失或不一致，在此强制一致）
+            # 公共接口请求步骤所属应用强制对齐用例
             if case_project and len(steps_data) == 1:
                 only_step = steps_data[0]
                 if getattr(only_step, "request_project_id", None) != case_project:
@@ -1243,7 +1181,7 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
     @staticmethod
     def _validate_public_api_tree(steps_data: List["AutoTestStepTreeUpdateItem"]) -> None:
         """
-        校验公共接口步骤树形态：有且仅有 1 个 HTTP/TCP 根步骤，且不携带子级结构与数据源。
+        校验公共接口步骤树形态：有且仅有 1 个 HTTP/TCP/OpenAPI 根步骤，且不携带子级结构与数据源。
 
         :param steps_data: 根级步骤树项列表
         :return: None
@@ -1274,6 +1212,8 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
             branch_index: Optional[int] = None,
             parent_step_instance: Optional[AutoTestStepModel] = None,
             case_cache: Optional[Dict[int, AutoTestCaseModel]] = None,
+            retained_step_ids: Optional[Set[int]] = None,
+            retained_step_codes: Optional[Set[str]] = None,
     ) -> Dict[str, Any]:
         """
         递归保存步骤树：按 step_id/step_code 判定新增或更新，并处理条件分支、数据源复制与递归子节点。
@@ -1283,31 +1223,32 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
         :param branch_index: 当前层级所属分支序号（条件分支子步骤使用）
         :param parent_step_instance: 当前层级父步骤实例（递归时由上层传入，命中时复用免重复查询）
         :param case_cache: 用例实例缓存（根级调用自动创建，递归共享，同一用例整树只查一次）
+        :param retained_step_ids: 本次整树提交中仍保留的全部 step_id（根级调用自动收集，递归共享）
+        :param retained_step_codes: 本次整树提交中仍保留的全部 step_code（根级调用自动收集，递归共享）
         :return: {"created_count": 新增数, "updated_count": 更新数, "process_detail": {case_id: 已处理 step_code 集合}, "success_detail": 节点摘要列表}
         :raises ParameterException: 跨用例迁移、必填字段缺失、父步骤类型不允许包含子步骤
         :raises DataAlreadyExistsException: 新增时父步骤与当前步骤不属于同一用例
         :raises NotFoundException: 定位的步骤、用例、父步骤或引用用例不存在
         :raises DataBaseStorageException: 落库失败
         """
-        # 定位与归属：step_id 优先、其次 step_code；定位到的步骤必须属于入参 case_id，禁止借 step_id 跨用例迁移；
-        # 结构约束：父步骤必须存在、同用例且类型为循环结构/条件分支，新增时 step_no/step_type 必填；
-        # branch_index 约定：分支子步骤写入所属分支序号（从0起），条件分支步骤自身归一化为0，其余新增不写入/更新置NULL；
-        # 条件分支子步骤为“差量替换”（未提交的旧子步骤物理删除并同步硬删其数据源），其他子步骤增量新增/更新；
-        # step_no 唯一性不逐个节点拦截，由调用方在整树写完后调 assert_step_no_unique 终态校验
-        # 本层及递归子层的累计指标：成功计数、节点摘要、按用例归集的已处理 step_code
         created_count: int = 0
         updated_count: int = 0
         success_detail: List[Dict[str, Any]] = []
         processed_step_codes: Dict[int, Set[str]] = {}
-        # 仅循环结构与条件分支允许包含子步骤（新增与更新共用该白名单）
         allowed_children_types = {AutoTestStepType.LOOP, AutoTestStepType.IF}
         case_crud = AutoTestCaseCrud()
-        # 同一保存调用内同一用例只查一次，降低整树保存长事务内的重复查询
         case_cache: Dict[int, AutoTestCaseModel] = {} if case_cache is None else case_cache
+        if retained_step_ids is None and retained_step_codes is None:
+            retained_step_ids = set()
+            retained_step_codes = set()
+            for node in self._iter_tree_steps(steps_data):
+                node_id = getattr(node, "step_id", None)
+                node_code = getattr(node, "step_code", None)
+                if node_id:
+                    retained_step_ids.add(node_id)
+                if node_code:
+                    retained_step_codes.add(node_code)
 
-        # 公共家族约束（仅根级调用校验）：公共脚本/公共接口均不可引用其他脚本、全树不可绑定数据源；
-        # 公共接口另有形态约束（有且仅有 1 个 HTTP/TCP 根步骤）。
-        # 与用例保存同事务执行（用例更新在前），此处读到的是目标类型，校验失败抛异常由上层事务回滚。
         if parent_step_id is None and branch_index is None and steps_data:
             root_case_id: Optional[int] = steps_data[0].case_id
             if root_case_id:
@@ -1319,7 +1260,6 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
                 )
                 if root_case and root_case.case_type in PUBLIC_CASE_TYPES:
                     self._validate_public_family_tree(steps_data, root_case.case_type, root_case.case_project)
-            # 环境配置引用：整树一次性收集后单次 IN 批量校验（含 children 与条件分支子步骤）
             await _assert_config_mode_references(_collect_tree_config_mode_requirements(steps_data))
 
         for sid, step_data in enumerate(steps_data, start=1):
@@ -1349,7 +1289,6 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
                 LOGGER.error(error_message)
                 raise ParameterException(message=error_message)
 
-            # 步骤不存在，执行新增，及验证必填字段
             if not step_instance:
                 if not case_id:
                     error_message: str = f"第{sid}条步骤新增失败, 参数[case_id]不允许为空"
@@ -1374,7 +1313,7 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
                 parent_step: Optional[AutoTestStepModel] = None
                 final_parent_step_id = parent_step_id if parent_step_id is not None else step_data.parent_step_id
                 if final_parent_step_id:
-                    # 递归调用时父实例已由上层传入，命中即复用，避免每个子节点重复查询同一父步骤
+                    # 复用上层传入的父实例，避免重复查询
                     if parent_step_instance is not None and final_parent_step_id == parent_step_instance.id:
                         parent_step = parent_step_instance
                     else:
@@ -1413,8 +1352,7 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
                 create_step_dict["step_is_skipped"] = bool(getattr(step_data, "step_is_skipped", False))
                 if final_parent_step_id is not None:
                     create_step_dict["parent_step_id"] = final_parent_step_id
-                # branch_index 仅条件分支相关步骤持有(从0开始)：分支子步骤取所属分支序号，
-                # 条件分支步骤本身归一化为0；其余步骤不写入(落库为 NULL)
+                # branch_index 仅条件分支相关步骤持有：分支子步骤取所属分支序号，条件分支步骤为 0，其余为 NULL
                 if branch_index is not None:
                     create_step_dict["branch_index"] = branch_index
                 elif step_data.step_type == AutoTestStepType.IF:
@@ -1474,7 +1412,6 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
                 step_dict["step_id"] = new_step_instance.id
                 success_detail.append(step_dict)
 
-                # 递归处理子步骤
                 if step_data.step_type == AutoTestStepType.IF and step_data.branch_items:
                     for bi, branch in enumerate(step_data.branch_items):
                         if branch.branch_children:
@@ -1484,6 +1421,8 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
                                 branch_index=bi,
                                 parent_step_instance=new_step_instance,
                                 case_cache=case_cache,
+                                retained_step_ids=retained_step_ids,
+                                retained_step_codes=retained_step_codes,
                             )
                             created_count += child_result["created_count"]
                             updated_count += child_result["updated_count"]
@@ -1497,13 +1436,14 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
                             parent_step_id=new_step_instance.id,
                             parent_step_instance=new_step_instance,
                             case_cache=case_cache,
+                            retained_step_ids=retained_step_ids,
+                            retained_step_codes=retained_step_codes,
                         )
                         created_count += child_result["created_count"]
                         updated_count += child_result["updated_count"]
                         processed_step_codes[case_id].update(child_result["process_detail"].get(case_id, set()))
                         success_detail.extend(child_result.get("success_detail", []))
 
-            # 步骤存在，执行更新
             else:
                 update_dict = step_data.model_dump(
                     exclude_none=True,
@@ -1515,17 +1455,8 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
                     update_dict=update_dict,
                     field_names=STEP_CLEARABLE_JSON_FIELDS
                 )
-                # step_is_skipped=False 需显式落库（exclude_none 会保留 False，此处再兜底一次）
                 update_dict["step_is_skipped"] = bool(getattr(step_data, "step_is_skipped", False))
-                if "parent_step_id" not in step_data.model_dump(exclude_unset=True) and parent_step_id is not None:
-                    update_dict["parent_step_id"] = parent_step_id
-                elif step_data.parent_step_id is not None:
-                    update_dict["parent_step_id"] = step_data.parent_step_id
-                elif step_data.parent_step_id is None and parent_step_id is None:
-                    # 明确设置为None（根步骤）
-                    update_dict["parent_step_id"] = None
-                # branch_index 仅条件分支相关步骤持有(从0开始)：分支子步骤取所属分支序号，条件分支步骤本身归一化为0；
-                # 其余步骤显式重置为 NULL，避免步骤移出分支后残留旧值
+                update_dict["parent_step_id"] = parent_step_id
                 if branch_index is not None:
                     update_dict["branch_index"] = branch_index
                 elif step_data.step_type == AutoTestStepType.IF:
@@ -1539,7 +1470,7 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
                     ]
                     update_dict.pop("loop_conditions", None)
 
-                # step_no 唯一性改由整树写完后的终态校验保证，不在更新途中逐步拦截（理由同新增分支）
+                # step_no 唯一性由整树写完后的终态校验保证
                 if "case_id" in update_dict:
                     case_id: int = update_dict.get("case_id", step_instance.case_id)
                     case: Optional[AutoTestCaseModel] = await _get_case_cached(
@@ -1557,9 +1488,8 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
                         LOGGER.error(error_message)
                         raise NotFoundException(message=error_message)
 
-                if "parent_step_id" in update_dict and update_dict["parent_step_id"]:
-                    parent_step_id: int = update_dict["parent_step_id"]
-                    # 目标父与递归传入的父实例一致时直接复用，避免每个子节点重复查询同一父步骤
+                if parent_step_id:
+                    # 复用上层传入的父实例，避免重复查询
                     if parent_step_instance is not None and parent_step_id == parent_step_instance.id:
                         parent_step = parent_step_instance
                     else:
@@ -1618,7 +1548,7 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
                         if not parent:
                             break
                         current_parent_id = parent.parent_step_id
-                    # 防御兜底：环判定已在 while 内对同一条件提前抛错，此处理论上不可达
+                    # 环判定已在 while 内提前抛错，此处为防御兜底
                     if current_parent_id == step_id:
                         continue
 
@@ -1632,7 +1562,7 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
                     )
 
                 try:
-                    # step_instance 已在本层定位时查得，复用实例完成更新，避免scaffold.update内部重复SELECT
+                    # 复用已查实例，避免重复查询
                     self.fill_updated_user(update_dict)
                     updated_instance = step_instance.update_from_dict(update_dict)
                     await updated_instance.save()
@@ -1654,19 +1584,14 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
                 step_dict["created"] = False
                 step_dict["step_id"] = step_id
                 success_detail.append(step_dict)
-                # 递归处理子步骤（条件分支: 差量替换; 其他: 增量）
+                # 条件分支差量替换，其他子步骤增量处理
                 if step_data.step_type == AutoTestStepType.IF and step_data.branch_items:
-                    # 收集本次提交仍存在的子步骤ID，仅淘汰其余旧子步骤；
-                    # 必须先排除待更新项再删除，否则后续按 step_id 更新时会因查不到而报错
-                    retained_child_ids: Set[int] = set()
-                    for branch in step_data.branch_items:
-                        for child in (branch.branch_children or []):
-                            if getattr(child, "step_id", None):
-                                retained_child_ids.add(child.step_id)
+                    # 仅淘汰不在本次整树提交中的旧子步骤，避免后续按 step_id 更新时查不到
                     stale_children_qs = self.model.filter(parent_step_id=step_id)
-                    # 差量淘汰：保留集之外的旧子步骤（含历史软删残留）一律物理删除
-                    if retained_child_ids:
-                        stale_children_qs = stale_children_qs.exclude(id__in=retained_child_ids)
+                    if retained_step_ids:
+                        stale_children_qs = stale_children_qs.exclude(id__in=retained_step_ids)
+                    if retained_step_codes:
+                        stale_children_qs = stale_children_qs.exclude(step_code__in=retained_step_codes)
                     stale_rows: List[Dict[str, Any]] = await stale_children_qs.values(
                         "id", "step_code", "case_id"
                     )
@@ -1685,6 +1610,8 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
                                 branch_index=bi,
                                 parent_step_instance=updated_instance,
                                 case_cache=case_cache,
+                                retained_step_ids=retained_step_ids,
+                                retained_step_codes=retained_step_codes,
                             )
                             created_count += child_result["created_count"]
                             updated_count += child_result["updated_count"]
@@ -1698,6 +1625,8 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
                             parent_step_id=step_id,
                             parent_step_instance=updated_instance,
                             case_cache=case_cache,
+                            retained_step_ids=retained_step_ids,
+                            retained_step_codes=retained_step_codes,
                         )
                         created_count += child_result["created_count"]
                         updated_count += child_result["updated_count"]
@@ -1769,14 +1698,10 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
         :raises NotFoundException: 用例不存在（未预载时）
         :raises DataBaseStorageException: 报告或明细落库失败（整事务回滚）
         """
-        # 执行流程：①取用例并推导变量池传递开关 ②取步骤树（步骤数0直接拒绝）③聚合会话变量
-        # ④引擎执行（save_report=True 仅生成快照不落库）⑤单事务写报告+明细并回写用例状态与最近执行时间；
-        # 本方法不吞异常，执行期/落库期异常由调用方 _execute_one_case 统一兜底为失败结果
         if not initial_variables or not isinstance(initial_variables, list):
             LOGGER.info(f"初始化变量[initial_variables]为空或非列表类型")
             initial_variables = []
 
-        # 1.查询用例信息(调用方已预载时直接复用，多轮执行不重复查询)
         case_crud = AutoTestCaseCrud()
         case_instance = (
             preloaded_case if preloaded_case is not None
@@ -1793,7 +1718,6 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
             case_instance, "session_transfer", AutoTestSessionTransfer.DISABLE
         ) == AutoTestSessionTransfer.ENABLED
 
-        # 2.查询步骤树数据(调用方已预载时直接复用，多轮执行不重复查询)
         load: AutoTestCaseStepTreeLoadResult = (
             preloaded_tree if preloaded_tree is not None else await self.get_case_tree(case_id)
         )
@@ -1814,10 +1738,8 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
                         merged[it.key] = it
             return list(merged.values())
 
-        # 3.聚合会话变量：按用例级变量池 → 步骤树 session_variables → initial_variables → inherited_variables
-        # 依次合并，inherited_variables(上一条数据源累积池)放末位，同名变量覆盖前序来源。
-        # 任务侧 task_kwargs 的 initial_variables 为 JSON 字典列表，统一在此边界转 StepVariablesBase：
-        # dict 项对引擎按 key 查找不可见(isinstance 过滤)，且会使变量池合并的 item.key 访问直接报错
+        # 会话变量按 用例 → 步骤树 → 初始变量 → 上一条累积池 合并，后者覆盖前者
+        # 任务侧初始变量可能是字典，统一转为模型后再合并
         merge_all_variables: List[StepVariablesBase] = _merge_session_variables(
             step_variables_list_from_storage(getattr(case_instance, "session_variables", None)),
             AutoTestToolService.collect_session_variables(load.root_steps),
@@ -1826,17 +1748,15 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
         )
         LOGGER.info(f"检查用例[id={case_id}]步骤树数据规范成功, 收集会话变量成功")
 
-        # 4.获取根步骤（仅保留 parent_step_id 为 None 的节点，避免重复执行子节点）
+        # 仅执行根步骤，避免重复执行子节点
         root_steps: List[AutoTestStepTreeUpdateItem] = [s for s in load.root_steps if s.parent_step_id is None]
         if not root_steps:
             error_message: str = f"获取用例[id={case_id}]根步骤失败, 没有任何可执行的根步骤"
             LOGGER.error(error_message)
             raise ParameterException(message=error_message)
 
-        # 5.执行用例（延迟落库）：执行阶段不持事务，落库阶段在同一事务内完成，
-        # 保证「报告 + 明细 + 用例状态」要么全部成功要么全部失败，且全程不长时间占锁
+        # 执行阶段不落库，报告、明细与用例状态在同一事务内写入
         engine = AutoTestStepExecutionEngine(save_report=True, task_code=task_code, batch_code=batch_code)
-        # save_report=True：引擎只返回 defer_create_report 与 pending_create_details 快照，不在执行期落库
         results, logs, _, statistics, engine_session_variables, defer_create_report, pending_create_details = await engine.execute_case(
             case=case_dict,
             steps=root_steps,
@@ -1849,7 +1769,7 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
         if defer_create_report is not None and round_no:
             defer_create_report.round_no = round_no
         async with in_transaction():
-            # 报告 → 明细 → 用例状态三段同事务：任一步失败整体回滚，避免出现“有报告无明细”或状态错位
+            # 报告、明细与用例状态同事务，任一步失败整体回滚
             report_instance = await AutoTestReportCrud().create_report(report_in=defer_create_report)
             await AutoTestDetailCrud().create_details(details_in=list(pending_create_details or []))
             # 单次执行本轮直接回写用例状态；多轮执行(update_case_state=False)延迟到调用方聚合回写
@@ -1912,8 +1832,7 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
         :param empty_error: 轮次结果为空时的失败原因
         :return: 聚合后的单用例结果字典（含 execute_runs 实际轮次）
         """
-        # 口径：步数按轮次累加、passed_ratio 按累计步数重算；success 直接取 case_ok 不在本方法内重算；
-        # 用例标识与 report_code 取最后一轮；error 仅在无轮次结果时填充失败原因，有结果时置空
+        # 步数逐轮累加，成功率按累计步数重算；标识与报告号取最后一轮
         if not case_results:
             return {
                 "case_id": case_id,
@@ -1929,7 +1848,6 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
                 "passed_ratio": 0.0,
                 "report_code": None,
             }
-        # 用例标识与报告号取最后一轮（同一用例各轮一致），步数则逐轮累加
         last = case_results[-1]
         total_steps = sum(int(r.get("total_steps") or 0) for r in case_results)
         success_steps = sum(int(r.get("success_steps") or 0) for r in case_results)
@@ -1975,9 +1893,7 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
         :param batch_code: 批次标识代码，可选；外部预生成传入时沿用，缺省自动生成
         :return: 含 batch_code、total_cases、success_cases、failed_cases、success_rate、results 的批次汇总字典
         """
-        # batch_code 每次调用重新生成（时间戳-uuid），贯穿本批次所有报告与明细；
-        # PARALLEL 时并发派发（gather 保序），其余顺序执行，用例内多轮始终串行；
-        # 汇总按单用例聚合结果的 success 计数（与步数无关），单用例异常已在 _execute_one_case 内兜底不中断整批
+        # 并行时用例间并发派发，其余顺序执行；用例内多轮始终串行
         if not initial_variables or not isinstance(initial_variables, list):
             initial_variables = []
 
@@ -1990,10 +1906,10 @@ class AutoTestStepCrud(ScaffoldCrud[AutoTestStepModel, AutoTestStepCreate, AutoT
         batch_code: str = batch_code or f"{int(datetime.datetime.now().timestamp())}-{uuid.uuid4().hex.upper()}"
         cases_cfg_map: Dict[str, Any] = cases_execute_config if isinstance(cases_execute_config, dict) else {}
 
-        # 并行执行模式判定：StringEnum继承str，枚举与存量字符串值等价比较；为空时视为串行(历史调用兼容)
+        # 枚举与存量字符串值等价比较；为空时按串行处理
         is_parallel: bool = execute_mode == AutoTestTaskExecuteMode.PARALLEL
         if is_parallel:
-            # 用例间无先后依赖时并行执行：单次并发派发全部用例，gather保序使汇总结果顺序与串行一致
+            # gather 保序，汇总结果顺序与串行一致
             results = list(await asyncio.gather(*[
                 self._execute_one_case(
                     case_id=case_id,
