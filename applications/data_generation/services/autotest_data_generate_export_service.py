@@ -155,7 +155,7 @@ def _write_test_case_sheet(
     wrapped = Alignment(vertical="center", wrap_text=True)
     for row, result in enumerate(results, start=2):
         scene_name, polarity = _parse_scene_name(get_result_value(result, "scene_name"))
-        title = f"[{context['step_name']}][{scene_name}]"
+        title = f"[{context['step_name']}]{scene_name}"
         sheet.row_dimensions[row].height = 36
         sheet.cell(row, 2, row - 1)
         values = {
