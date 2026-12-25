@@ -69,23 +69,38 @@ class ReportExcelService:
         :param rows: search_batch_reports 返回的报告行
         :return: 填充完成的工作簿
         """
+        # columns: Sequence[str] = (
+        #     "序号", "脚本名称", "数据源", "通过率",
+        #     "执行结果", "执行环境", "执行人员", "执行耗时", "执行时间", "批次标识", "报告标识",
+        # )
         columns: Sequence[str] = (
-            "序号", "脚本名称", "数据源", "通过率",
-            "执行结果", "执行环境", "执行人员", "执行耗时", "执行时间", "批次标识", "报告标识",
+            "序号", "脚本名称", "场景名称", "执行结果",
+            "步骤数", "成功数", "通过率", "环境", "执行耗时",
         )
         values: List[List[Any]] = [
+            # [
+            #     index,
+            #     row.get("case_name") or "",
+            #     cls._dataset_text(row),
+            #     row.get("step_pass_ratio") or "",
+            #     cls._case_state_text(row.get("case_state")),
+            #     cls._involve_envs_text(row),
+            #     row.get("created_user") or "",
+            #     row.get("case_elapsed") or "",
+            #     row.get("case_st_time") or "",
+            #     row.get("batch_code") or "",
+            #     row.get("report_code") or "",
+            # ]
             [
                 index,
                 row.get("case_name") or "",
                 cls._dataset_text(row),
-                row.get("step_pass_ratio") or "",
                 cls._case_state_text(row.get("case_state")),
+                row.get("step_total") or "",
+                row.get("step_pass_count") or "",
+                row.get("step_pass_ratio") or "",
                 cls._involve_envs_text(row),
-                row.get("created_user") or "",
                 row.get("case_elapsed") or "",
-                row.get("case_st_time") or "",
-                row.get("batch_code") or "",
-                row.get("report_code") or "",
             ]
             for index, row in enumerate(rows, start=1)
         ]
@@ -131,22 +146,37 @@ class ReportExcelService:
         :param rows: export_batch_scripts 返回的脚本汇总行
         :return: 填充完成的工作簿
         """
+        # columns: Sequence[str] = (
+        #     "用例ID", "用例名称", "执行结果", "执行次数",  "通过率",
+        #     "执行环境", "执行人员", "执行耗时", "执行时间", "结束时间",
+        # )
         columns: Sequence[str] = (
-            "用例ID", "用例名称", "执行结果", "执行次数",  "通过率",
-            "执行环境", "执行人员", "执行耗时", "执行时间", "结束时间",
+            "序号", "脚本名称", "执行结果", "脚本执行次数",  "通过率",
+            "环境", "执行人员", "执行时间", "执行耗时"
         )
         values: List[List[Any]] = [
+            # [
+            #     row.get("case_id") if row.get("case_id") is not None else "",
+            #     row.get("case_name") or "",
+            #     cls._status_text(row.get("case_exec_status")),
+            #     row.get("case_execute_count") or 0,
+            #     cls._pass_rate_text(row.get("case_pass_rate")),
+            #     cls._involve_envs_text(row),
+            #     row.get("created_user") or "",
+            #     cls._elapsed_text(row.get("case_elapsed")),
+            #     row.get("case_st_time") or "",
+            #     row.get("case_ed_time") or "",
+            # ]
             [
-                row.get("case_id") if row.get("case_id") is not None else "",
+                index,
                 row.get("case_name") or "",
                 cls._status_text(row.get("case_exec_status")),
                 row.get("case_execute_count") or 0,
                 cls._pass_rate_text(row.get("case_pass_rate")),
                 cls._involve_envs_text(row),
                 row.get("created_user") or "",
-                cls._elapsed_text(row.get("case_elapsed")),
                 row.get("case_st_time") or "",
-                row.get("case_ed_time") or "",
+                cls._elapsed_text(row.get("case_elapsed")),
             ]
             for index, row in enumerate(rows, start=1)
         ]
