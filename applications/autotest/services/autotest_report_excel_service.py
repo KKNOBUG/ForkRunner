@@ -74,8 +74,8 @@ class ReportExcelService:
         #     "执行结果", "执行环境", "执行人员", "执行耗时", "执行时间", "批次标识", "报告标识",
         # )
         columns: Sequence[str] = (
-            "序号", "脚本名称", "场景名称", "执行结果",
-            "步骤数", "成功数", "通过率", "环境", "执行耗时",
+            "序号", "场景名称", "执行结果",
+            "步骤数", "成功数", "通过率", "环境", "执行时间", "耗时",
         )
         values: List[List[Any]] = [
             # [
@@ -93,13 +93,13 @@ class ReportExcelService:
             # ]
             [
                 index,
-                row.get("case_name") or "",
                 cls._dataset_text(row),
                 cls._case_state_text(row.get("case_state")),
                 row.get("step_total") or "",
                 row.get("step_pass_count") or "",
                 row.get("step_pass_ratio") or "",
                 cls._involve_envs_text(row),
+                row.get("case_st_time") or "",
                 row.get("case_elapsed") or "",
             ]
             for index, row in enumerate(rows, start=1)
@@ -152,7 +152,7 @@ class ReportExcelService:
         # )
         columns: Sequence[str] = (
             "序号", "脚本名称", "执行结果", "脚本执行次数",  "通过率",
-            "环境", "执行人员", "执行时间", "执行耗时"
+            "环境", "执行人", "执行时间", "耗时"
         )
         values: List[List[Any]] = [
             # [
