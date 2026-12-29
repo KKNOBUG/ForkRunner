@@ -12,7 +12,7 @@ def main() -> None:
     :return: 无
     """
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
-    from applications.mcp.server import run_stdio
+    from applications.mcp.gateway.server import run_stdio
 
     parser = argparse.ArgumentParser(description="ScriptRunner MCP stdio server")
     parser.add_argument("--family", choices=["all", "scripts", "imports"], default="all")

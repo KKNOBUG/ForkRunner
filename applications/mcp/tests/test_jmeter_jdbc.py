@@ -1,8 +1,6 @@
 """验证JMX查询的环境、原生执行和变量传递。"""
 
 import os
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase, skipUnless
 from unittest.mock import AsyncMock, patch
 
@@ -10,23 +8,26 @@ import aiomysql
 from pydantic import ValidationError
 from tortoise import Tortoise
 
+from applications.mcp.tests.mysql_fixture import setup_mysql
 from applications.autotest.dependencies import get_autotest_api_services
 from applications.autotest.schemas.autotest_step_schema import AutoTestStepTreeUpdateItem
 from applications.autotest.services.autotest_runtime.validation.variable_flow import VariableFlowValidation
 from applications.mcp.runtime.database import is_imported
-from applications.mcp.draft_environment import answer_environment, resolve_environments
-from applications.mcp.draft_publisher import publish
-from applications.mcp.draft_schema import EnvironmentChoice, Save, Step
+from applications.mcp.runtime.jdbc_mapping import PREFIX as JDBC_PREFIX
+from applications.mcp.services.drafts.environment import answer_environment, resolve_environments
+from applications.mcp.services.drafts.publisher import publish
+from applications.mcp.schemas.draft_schema import EnvironmentChoice, Save
+from applications.mcp.schemas.step_schema import Step
 from applications.mcp.errors import ToolError
-from applications.mcp.imports import handle, receive_upload
-from applications.mcp.jmeter_database import check_databases
+from applications.mcp.services.imports.handler import handle
+from applications.mcp.services.imports.uploads import receive_upload
+from applications.mcp.services.jmeter.environment.database import check_databases
 from applications.autotest.models.autotest_env_config_model import AutoTestEnvBindModel, AutoTestEnvConfigModel
 from applications.autotest.models.autotest_env_model import AutoTestEnvModel
-from applications.mcp.services import autotest_jmeter_jdbc as jdbc
+from applications.mcp.services.jmeter.samplers import jdbc
 from applications.autotest.services.autotest_step_engine import (
     AutoTestStepExecutionEngine, DataBaseStepExecutor, StepExecutionContext, StepVariablesBase,
 )
-from configure import PROJECT_CONFIG
 from services import CTX_USERNAME, DataScope
 from applications.mcp.tests.test_jmeter_import import http
 from applications.mcp.tests.test_jmeter_script import ASSERT, POST, SAMPLER, script
@@ -71,14 +72,13 @@ class DatabaseContext(LocalContext):
 
 
 class JdbcTests(IsolatedAsyncioTestCase):
-    def setUp(self) -> None:
+    async def asyncSetUp(self) -> None:
         """初始化临时导入会话。
 
         :return: 无
         """
-        folder = TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.ctx = DatabaseContext(Path(folder.name) / "state.db", 1)
+        await setup_mysql(self)
+        self.ctx = DatabaseContext(1)
 
     def test_guard_and_mapping(self) -> None:
         """验证参数位置及运行时结果映射。
@@ -162,6 +162,31 @@ class JdbcTests(IsolatedAsyncioTestCase):
         self.assertFalse(any(i["severity"] == "blocking" for i in mapped.issues))
         self.assertEqual(mapped.scripts[0]["steps"][-1]["kind"], "database")
 
+    async def test_authored_query_selection(self) -> None:
+        """检查建稿查询环境缺失、重名和用户选择后的配置绑定。
+
+        :return: 无
+        """
+        step = {"kind": "database", "step_key": "read", "name": "读订单",
+                "database": {"sql": "SELECT 1", "columns": ["num"], "config_name": "orders"}}
+        draft = {"project_id": 1, "scripts": [{"script_key": "s", "steps": [step]}]}
+        self.ctx.configs = []
+        await resolve_environments(self.ctx, draft)
+        self.assertEqual(draft["environment_issues"][0]["code"], "ENV_DB_REQUIRED")
+        self.ctx.configs = [CONFIG, dict(CONFIG, env_id=2, env_name="uat", config_id=2, database_name="other")]
+        await resolve_environments(self.ctx, draft)
+        question, = draft["environment_issues"]
+        self.assertEqual(question["code"], "ENV_DB_SELECTION_REQUIRED")
+        self.assertNotIn("config_host", str(question))
+        answer = EnvironmentChoice(question_id=question["issue_id"], env_id=2, config_mode="orders")
+        await answer_environment(self.ctx, draft, answer)
+        self.assertEqual(step["database_operation"]["config_id"], 2)
+        self.assertEqual(step["env_ref"]["config_type"], "DB")
+        self.ctx.configs = [CONFIG]
+        await resolve_environments(self.ctx, draft)
+        self.assertEqual(draft["environment_issues"][0]["code"], "ENV_DB_REQUIRED")
+        self.assertNotIn("config_id", step["database_operation"])
+
     async def test_resolution(self) -> None:
         """验证同目标歧义、失效选择和指定环境。
 
@@ -191,8 +216,6 @@ class JdbcTests(IsolatedAsyncioTestCase):
 
         :return: 用例、原生步骤及数据库配置引用
         """
-        await Tortoise.init(db_url="sqlite://:memory:", modules={"models": PROJECT_CONFIG.APPLICATIONS_MODELS})
-        self.addAsyncCleanup(Tortoise.close_connections)
         await Tortoise.generate_schemas()
         services = await get_autotest_api_services()
         owner = self.ctx.username
@@ -232,7 +255,7 @@ class JdbcTests(IsolatedAsyncioTestCase):
         _, steps, _ = await self.publish_chain()
         self.assertEqual(len(steps), 4)
         self.assertEqual(steps[1].database_operates[0].config_mode, "orders")
-        self.assertTrue(steps[1].database_operates[0].desc.startswith(jdbc.PREFIX))
+        self.assertTrue(steps[1].database_operates[0].desc.startswith(JDBC_PREFIX))
         renamed = steps[1].database_operates[0].model_copy(update={"variable_name": "renamed"})
         self.assertTrue(is_imported(renamed))
 
@@ -249,7 +272,7 @@ class JdbcTests(IsolatedAsyncioTestCase):
         await ctx.preload_execute_configs()
         operation = step.database_operates[0]
         with patch("applications.autotest.services.autotest_step_engine.get_app_database_pool") as manager:
-            for desc in ("", None, "@jmeter.jdbc.notes", jdbc.PREFIX + "[]", "@jmeter.jdbc.v2:[]"):
+            for desc in ("", None, "@jmeter.jdbc.notes", JDBC_PREFIX + "[]", "@jmeter.jdbc.v2:[]"):
                 with self.subTest(desc=desc):
                     operation.desc = desc
                     errors = VariableFlowValidation.validate_variable_flow([step])

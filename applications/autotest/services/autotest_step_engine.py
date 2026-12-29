@@ -15,7 +15,6 @@ from urllib.parse import unquote
 
 import httpx
 import orjson
-from aiomysql import Pool
 
 if TYPE_CHECKING:
     # 仅类型检查期导入：dependencies 会反向依赖 autotest_step_crud，而后者导入本模块，运行期导入将形成循环依赖
@@ -207,6 +206,8 @@ class StepExecutionContext:
         self.logs: Dict[str, List[str]] = {}
         # 待落库明细：非None时执行器只追加不写库，由调用方在短事务内统一写入
         self.pending_details = pending_details
+        # 循环轮次栈：外层到内层的当前轮次；loop_cycles 取栈顶，loop_path 取整条路径
+        self._loop_cycle_stack: List[int] = []
         # 循环轮次：key=step_code，value=当前轮次（由循环执行器写入，明细 loop_cycles 取自此处）
         self.step_cycle_index: Dict[str, int] = {}
         # 当前执行步骤标识：日志默认归属目标，嵌套执行时由 execute() 保存与恢复
@@ -1140,6 +1141,27 @@ class StepExecutionContext:
         """当前执行步骤的step_code，用于日志归属。"""
         return self._current_step_code
 
+    @property
+    def current_loop_cycle(self) -> Optional[int]:
+        """当前最内层循环轮次；不在循环内时为None。"""
+        return self._loop_cycle_stack[-1] if self._loop_cycle_stack else None
+
+    @property
+    def current_loop_path(self) -> Optional[str]:
+        """当前完整循环路径，如 "1/2/3"；不在循环内时为None。"""
+        if not self._loop_cycle_stack:
+            return None
+        return "/".join(str(cycle) for cycle in self._loop_cycle_stack)
+
+    def push_loop_cycle(self, loop_cycle: int) -> None:
+        """进入一层循环轮次。"""
+        self._loop_cycle_stack.append(loop_cycle)
+
+    def pop_loop_cycle(self) -> None:
+        """退出当前层循环轮次；栈空时忽略。"""
+        if self._loop_cycle_stack:
+            self._loop_cycle_stack.pop()
+
 
 class BaseStepExecutor:
     """步骤执行器基类：一个实例只对应一个步骤节点，持有 step 与 context。"""
@@ -1230,23 +1252,34 @@ class BaseStepExecutor:
         result.dataset_name = dataset_name
         return step_struct
 
-    def evaluate_condition(self, condition: ConditionsBase, *, operation_type: str = "条件") -> bool:
+    def evaluate_condition(
+            self,
+            condition: ConditionsBase,
+            *,
+            operation_type: str = "条件",
+            condition_label: str = "",
+    ) -> bool:
         """
         评估条件是否成立：解析左侧表达式与右侧比较值中的占位符，再按操作符比较。
 
         :param condition: 条件模型（condition_expr/condition_compare/condition_value）
         :param operation_type: 错误信息前缀（循环结构/条件分支）
+        :param condition_label: 条件来源描述（如条件分支的第N个分支），写入错误信息便于定位
         :return: 条件成立返回True
         :raises StepExecutionError: 条件字段缺失、占位符解析失败或比较符非法
         """
         condition_expr = condition.condition_expr
         condition_compare = condition.condition_compare
         condition_value = condition.condition_value
+        label: str = f"{condition_label} " if condition_label else ""
+        condition_detail: str = (
+            f"条件表达式: {condition_expr!r}\n\t"
+            f"条件操作符: {condition_compare!r}\n\t"
+            f"条件比较值: {condition_value!r}"
+        )
         if condition_expr is None or condition_compare is None:
             raise StepExecutionError(
-                f"【{operation_type}】条件缺少必要字段: \n\t"
-                f"条件表达式: {condition_expr!r}\n\t"
-                f"条件操作符: {condition_compare!r}"
+                f"【{operation_type}】{label}条件缺少必要字段: \n\t{condition_detail}"
             )
 
         try:
@@ -1257,24 +1290,30 @@ class BaseStepExecutor:
                     actual_value = self.context.get_variable(variable_name)
                 except KeyError as e:
                     raise StepExecutionError(
-                        f"【{operation_type}】条件表达式中变量未定义: {variable_name}"
+                        f"【{operation_type}】{label}条件表达式中变量未定义: {variable_name}\n\t{condition_detail}"
                     ) from e
             else:
                 actual_value = resolved_expr
         except StepExecutionError:
             raise
         except Exception as e:
-            raise StepExecutionError(f"【{operation_type}】条件表达式占位符解析异常, 错误描述: {e}") from e
+            raise StepExecutionError(
+                f"【{operation_type}】{label}条件表达式占位符解析异常, 错误描述: {e}\n\t{condition_detail}"
+            ) from e
 
         try:
             resolved_value = self.context.resolve_placeholders(variables=condition_value, step_code=self.step_code)
         except Exception as e:
-            raise StepExecutionError(f"【{operation_type}】条件比较值占位符解析异常, 错误描述: {e}") from e
+            raise StepExecutionError(
+                f"【{operation_type}】{label}条件比较值占位符解析异常, 错误描述: {e}\n\t{condition_detail}"
+            ) from e
 
         try:
             return AutoTestToolService.compare_assertion(actual_value, condition_compare, resolved_value)
         except ValueError as e:
-            raise StepExecutionError(f"【{operation_type}】条件表达式执行异常, 错误描述: {e}") from e
+            raise StepExecutionError(
+                f"【{operation_type}】{label}条件表达式执行异常, 错误描述: {e}\n\t{condition_detail}"
+            ) from e
 
     def execute_config_key(self, database_operates_index: Optional[int] = None) -> Optional[str]:
         """
@@ -1486,7 +1525,9 @@ class BaseStepExecutor:
         start: float = time.perf_counter()
         step_start_time: datetime = datetime.now()
         step_st_time_str: str = step_start_time.strftime("%Y-%m-%d %H:%M:%S.%f")
-        num_cycles: Optional[int] = self.context.step_cycle_index.get(self.step_code)
+        # 本步骤自身明细取「进入本步骤时」的循环上下文：循环步骤自己的明细属于外层路径，循环轮次在子步骤执行期间才压栈。
+        num_cycles: Optional[int] = self.context.current_loop_cycle
+        loop_path: Optional[str] = self.context.current_loop_path
         if self.step_code:
             self.context.step_cycle_index.setdefault(self.step_code, num_cycles)
         result = StepExecutionResult(
@@ -1573,7 +1614,7 @@ class BaseStepExecutor:
             result.elapsed = round(end - start, 6)
             if self.context.report_code:
                 try:
-                    await self._save_step_detail(result, step_st_time_str, num_cycles)
+                    await self._save_step_detail(result, step_st_time_str, num_cycles, loop_path)
                 except Exception as e:
                     detail_fail_prefix: str = "[明细收集失败]"
                     detail_fail_message: str = (
@@ -1604,13 +1645,20 @@ class BaseStepExecutor:
                     )
         return result
 
-    async def _save_step_detail(self, result: StepExecutionResult, step_st_time_str: str, num_cycles: int) -> None:
+    async def _save_step_detail(
+            self,
+            result: StepExecutionResult,
+            step_st_time_str: str,
+            num_cycles: Optional[int],
+            loop_path: Optional[str],
+    ) -> None:
         """
         将本步骤执行结果序列化为明细创建体并追加到context.pending_details，由调用方在短事务内统一落库。
 
         :param result: 本步骤执行结果对象
         :param step_st_time_str: 步骤开始时间字符串
         :param num_cycles: 循环第几轮（非循环步骤为None，明细落NULL）
+        :param loop_path: 完整循环路径（外层到内层，以/分隔；非循环步骤为None）
         :return: None
         """
         step_end_time: datetime = datetime.now()
@@ -1661,6 +1709,7 @@ class BaseStepExecutor:
             step_exec_logger=step_exec_logger,
             step_exec_except=result.error,
             loop_cycles=num_cycles,
+            loop_path=loop_path,
             # 请求相关
             request_url=actual_request.get("request_url"),
             request_port=actual_request.get("request_port"),
@@ -1833,30 +1882,45 @@ class LoopStepExecutor(BaseStepExecutor):
             loop_message: str,
             include_variables: List[StepVariablesBase],
     ) -> bool:
+        """进入一层循环轮次，执行子步骤后无论成败都退出该层路径。"""
+        self.context.push_loop_cycle(loop_no)
+        try:
+            return await self._execute_loop_round_body(
+                result=result,
+                on_error=on_error,
+                loop_no=loop_no,
+                loop_mode=loop_mode,
+                loop_message=loop_message,
+                include_variables=include_variables,
+            )
+        finally:
+            self.context.pop_loop_cycle()
+
+    async def _execute_loop_round_body(
+            self,
+            result: StepExecutionResult,
+            on_error: AutoTestLoopErrorStrategy,
+            loop_no: int,
+            loop_mode: str,
+            loop_message: str,
+            include_variables: List[StepVariablesBase],
+    ) -> bool:
         """
         执行单轮子步骤：标记本轮轮次、写入本轮循环变量、执行子步骤树并按错误策略处理失败。
 
         :param result: 用于挂载子步骤结果的StepExecutionResult
-        :param on_error: 子步骤失败时的处理策略：CONTINUE=继续下一轮，BREAK=中断本层循环，STOP=停止本步并标记停止整个脚本执行
+        :param on_error: 子步骤失败时的处理策略：CONTINUE=继续下一轮，BREAK=中断本层循环，STOP=停止本步并标记停止整个用例执行
         :param loop_no: 当前轮次
         :param loop_mode: 循环模式（仅用于日志文案）
         :param loop_message: 本轮执行日志文案
         :param include_variables: 本轮写入会话变量的循环变量列表
-        :return: True=继续下一轮；False=按[中断循环]或[停止整个脚本执行]策略结束本层循环
+        :return: True=继续下一轮；False=按[中断循环]或[停止整个用例执行]策略结束本层循环
         """
-        if self.step_code:
-            self.context.step_cycle_index[self.step_code] = loop_no
-
         self.context.log(message=loop_message, step_code=self.step_code)
         self.context.update_variables(include_variables, scope="session_variables")
-        for child in self.children:
-            # 子步明细根据自己的 step_code 取轮次（无 step_code 时退化为 step_id）
-            child_code = child.step_code or (str(child.step_id) if child.step_id is not None else "")
-            if child_code:
-                self.context.step_cycle_index[child_code] = loop_no
 
         try:
-            # 停止整个脚本执行策略下本轮子步失败即终止，不再执行本轮剩余子步
+            # 停止整个用例执行策略下本轮子步失败即终止，不再执行本轮剩余子步
             child_results = await self._execute_children(
                 stop_on_failure=(on_error == AutoTestLoopErrorStrategy.STOP)
             )
@@ -1877,14 +1941,14 @@ class LoopStepExecutor(BaseStepExecutor):
 
         for child in child_results:
             result.children.append(child)
-            # 内层步骤已要求停止整个脚本执行时，无视本层策略直接向上传播
+            # 内层步骤已要求停止整个用例执行时，无视本层策略直接向上传播
             if child.stop_case_execution:
                 result.success = False
                 result.stop_case_execution = True
                 if not result.error:
                     result.error = (
                         f"【循环结构】{loop_mode}, "
-                        f"内层步骤要求停止整个脚本执行\n\t"
+                        f"内层步骤要求停止整个用例执行\n\t"
                         f"错误描述: {child.error!r}"
                     )
                 self.context.log(message=result.error, step_code=self.step_code)
@@ -1895,7 +1959,7 @@ class LoopStepExecutor(BaseStepExecutor):
                     result.stop_case_execution = True
                     result.error = (
                         f"【循环结构】{loop_mode}, "
-                        f"子步骤执行失败(错误处理策略: 停止整个脚本执行)\n\t"
+                        f"子步骤执行失败(错误处理策略: 停止整个用例执行)\n\t"
                         f"错误描述: {child.error!r}"
                     )
                     self.context.log(message=result.error, step_code=self.step_code)
@@ -2338,7 +2402,11 @@ class ConditionStepExecutor(BaseStepExecutor):
                 else:
                     if not branch.branch_conditions:
                         raise StepExecutionError(f"【条件分支】第{i + 1}个分支({branch.branch_type})缺少 branch_conditions")
-                    matched = self.evaluate_condition(branch.branch_conditions, operation_type="条件分支")
+                    matched = self.evaluate_condition(
+                        branch.branch_conditions,
+                        operation_type="条件分支",
+                        condition_label=f"第{i + 1}个分支({branch.branch_type})",
+                    )
 
                 if matched:
                     desc = branch.branch_desc or branch.branch_type
@@ -3259,8 +3327,8 @@ class DataBaseStepExecutor(BaseStepExecutor):
                             f"【数据库请求】{operate_no}：执行配置[{operate_config_name}]所属应用与"
                             f"操作应用(project_id={operate_project_id})不一致，请重新选择配置"
                         )
-
-                    database_pool: Pool = await pool_manager.get_or_create_pool_by_mode(
+                    # 执行数据库请求操作
+                    database_pool: Any = await pool_manager.get_or_create_pool_by_mode(
                         project_id=str(operate_project_id),
                         env_id=current_op_execute_cfg.env_id,
                         config_mode=current_op_execute_cfg.config_mode,

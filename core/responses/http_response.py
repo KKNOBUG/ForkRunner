@@ -14,8 +14,8 @@ class SuccessResponse(BaseResponse):
     data = {}
     total = None
 
-    def __init__(self, message: Optional[str] = None, data: DataType = None, total: Optional[int] = None):
-        super(SuccessResponse, self).__init__(message=message, data=data, total=total)
+    def __init__(self, message: Optional[str] = None, data: DataType = None, total: Optional[int] = None, use_orjson: bool = False):
+        super(SuccessResponse, self).__init__(message=message, data=data, total=total, use_orjson=use_orjson)
 
 
 class FailureResponse(BaseResponse):
@@ -126,6 +126,7 @@ class UnauthorizedResponse(BaseResponse):
             data=data,
             total=total,
         )
+
 
 class ForbiddenResponse(BaseResponse):
     code = Code.CODE403

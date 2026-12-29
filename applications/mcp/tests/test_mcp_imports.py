@@ -13,11 +13,13 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from applications.mcp.draft_compile import compile_step
-from applications.mcp.drafts import handle as draft_handle
+from applications.mcp.tests.mysql_fixture import setup_mysql
+from applications.mcp.services.drafts.compiler import compile_step
+from applications.mcp.services.drafts.handler import handle as draft_handle
 from applications.mcp.errors import ToolError
-from applications.mcp.imports import handle, receive_upload
-from applications.mcp.store import StateStore
+from applications.mcp.services.imports.handler import handle
+from applications.mcp.services.imports.uploads import receive_upload
+from applications.mcp.storage.store import StateStore
 from applications.autotest.schemas.autotest_step_schema import (
     AutoTestHttpDebugRequest,
     AutoTestStepTreeUpdateItem,
@@ -34,14 +36,13 @@ from applications.autotest.services.autotest_step_engine import (
 class LocalContext:
     """用临时状态库代替账号授权服务。"""
 
-    def __init__(self, path: Path, owner: int) -> None:
+    def __init__(self, owner: int) -> None:
         """建立独立账号的测试上下文。
 
-        :param path: 状态库路径
         :param owner: 账号标识
         :return: 无
         """
-        self.store = StateStore(path, owner)
+        self.store = StateStore(owner)
         self.user_id = owner
         self.username = f"IMPORTER{owner}"
         self.configs = []
@@ -77,7 +78,7 @@ class LocalContext:
         :param path: API地址
         :return: 无
         """
-        assert (method, path) == ("POST", "/yk/autotest/case/import_jmeter_preview")
+        assert (method, path) == ("POST", "/zsj/autotest/mcp/case/import_jmeter_preview")
 
     def upload_url(self, session_id: str) -> str:
         """返回测试平台的相对上传地址。
@@ -97,8 +98,8 @@ class ImportTest(unittest.IsolatedAsyncioTestCase):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock
         from applications.autotest.views.autotest_tool_view import list_funcs
-        from applications.mcp.draft_generated import TYPES
-        from applications.mcp.operation_catalog import context_query
+        from applications.mcp.services.drafts.generated import TYPES
+        from applications.mcp.services.operations.resource_query import context_query
         from applications.mcp.runtime.generators import GENERATORS, generator_catalog
 
         native = json.loads((await list_funcs()).body)["data"]
@@ -125,14 +126,13 @@ class ImportTest(unittest.IsolatedAsyncioTestCase):
         from urllib.parse import parse_qs, urlsplit
 
         from tortoise import Tortoise
-        from configure import PROJECT_CONFIG
         from common.generate_utils import GenerateUtils
         from applications.mcp.runtime.generators import GENERATORS
         from services import CTX_USERNAME
         from services.data_scope import DataScope
         from applications.autotest.dependencies import get_autotest_api_services
-        from applications.mcp.draft_publisher import publish
-        from applications.mcp.draft_schema import Save
+        from applications.mcp.services.drafts.publisher import publish
+        from applications.mcp.schemas.draft_schema import Save
         from applications.autotest.models.autotest_env_model import AutoTestEnvModel
         from applications.autotest.models.autotest_env_config_model import (
             AutoTestEnvBindModel,
@@ -197,7 +197,7 @@ lookup = requests.get('{base}/lookup', params={{'code':code,'day':today}},allow_
 assert lookup.status_code == 200
 """
         # 参考程序字节由本测试生成，独立进程只运行这一份固定本地样例。
-        reference = self.path.parent / "trusted_orders.py"
+        reference = self.directory / "trusted_orders.py"
         reference.write_text(source)
         harness = """import collections,datetime,json,random,runpy,sys
 counter=collections.Counter()
@@ -223,8 +223,6 @@ print(json.dumps(counter))
         expected = captured[:]
         captured.clear()
 
-        await Tortoise.init(db_url="sqlite://:memory:", modules={"models": PROJECT_CONFIG.APPLICATIONS_MODELS})
-        self.addAsyncCleanup(Tortoise.close_connections)
         await Tortoise.generate_schemas()
         services = await get_autotest_api_services()
         owner = CTX_USERNAME.set("IMPORTER")
@@ -246,8 +244,8 @@ print(json.dumps(counter))
             config_port=str(port),
             created_user="IMPORTER",
         )
-        ctx = Context(str(self.path.parent))
-        from applications.mcp.import_actor import ImportContext
+        ctx = Context()
+        from applications.mcp.services.imports.actor import ImportContext
         from applications.user.models.user_model import User
 
         user = await User.create(username="IMPORTER", alias="test", password="", is_superuser=True)
@@ -378,13 +376,10 @@ print(json.dumps(counter))
         """
         from kombu.exceptions import OperationalError
         from tortoise import Tortoise
-        from configure import PROJECT_CONFIG
         from applications.user.models.user_model import User
         from applications.autotest.models.autotest_project_model import AutoTestProjectModel
-        from applications.mcp.import_jobs import ASYNC_BYTES, execute_job
+        from applications.mcp.services.imports.jobs import ASYNC_BYTES, execute_job
 
-        await Tortoise.init(db_url="sqlite://:memory:", modules={"models": PROJECT_CONFIG.APPLICATIONS_MODELS})
-        self.addAsyncCleanup(Tortoise.close_connections)
         await Tortoise.generate_schemas()
         user = await User.create(username="IMPORTER", alias="test", password="", is_superuser=True)
         await AutoTestProjectModel.create(project_name="orders", created_user=user.username)
@@ -400,24 +395,28 @@ print(json.dumps(counter))
         files = await receive_upload(self.ctx, opened["upload_session_id"], [("large.py", src)])
         request = {"request_id": "async", "project_id": 1, "file_id": files["main_file_id"]}
         with patch(
-            "applications.mcp.import_jobs.dispatch_task", side_effect=OperationalError("offline")
+            "applications.mcp.services.imports.jobs.dispatch_task", side_effect=OperationalError("offline")
         ) as sender:
             queued = await handle("start_script_import", request, self.ctx)
             self.assertEqual(queued["dispatch_status"], "unavailable")
             poll = await handle("get_script_import", {"import_id": queued["import_id"]}, self.ctx)
             self.assertEqual(poll["status"], "queued")
+            self.assertIn("get_script_import", poll["next_action"])
+            self.assertNotIn("review_id", poll)
             self.assertEqual(poll["uploader"]["operator"]["employee_no"], "00128")
             sender.assert_called_once()
-        with patch("applications.mcp.import_jobs.dispatch_task") as sender:
+        with patch("applications.mcp.services.imports.jobs.dispatch_task") as sender:
             receipt = await handle("start_script_import", request, self.ctx)
             revoked = await handle("start_script_import", {**request, "request_id": "revoked"}, self.ctx)
             self.assertEqual(sender.call_count, 2)
-        with patch("applications.mcp.import_jobs.user_store", return_value=self.ctx.store):
+        with patch("applications.mcp.services.imports.jobs.user_store", return_value=self.ctx.store):
             await asyncio.gather(*(execute_job(user.id, receipt["import_id"]) for _ in range(2)))
             replay = await execute_job(user.id, receipt["import_id"])
             self.assertEqual(replay["status"], "finished")
             completed = await handle("get_script_import", {"import_id": receipt["import_id"]}, self.ctx)
             self.assertIn("ENV_REQUIRED", [q["code"] for q in completed["questions"]])
+            self.assertEqual(completed["state"], "needs_input")
+            self.assertNotIn("review_id", completed)
             self.assertEqual(completed["uploader"], poll["uploader"])
             self.assertEqual(len(await self.ctx.store.list("draft")), 1)
             self.assertIsNone(await self.ctx.store.get("file", "import_" + receipt["import_id"]))
@@ -537,8 +536,9 @@ print(json.dumps(counter))
         """
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.path = Path(tmp.name) / "imports.db"
-        self.ctx = LocalContext(self.path, 1)
+        await setup_mysql(self)
+        self.directory = Path(tmp.name)
+        self.ctx = LocalContext(1)
         opened = await handle(
             "prepare_script_upload", {"action": "open", "request_id": "o", "project_id": 1}, self.ctx
         )
@@ -580,7 +580,7 @@ def test_order():
         self.assertEqual(len(page["items"]), 1)
         self.assertEqual(page["uploader"], upload["uploader"])
         with self.assertRaises(ToolError) as denied:
-            await handle("get_script_import", {"import_id": result["import_id"]}, LocalContext(self.path, 2))
+            await handle("get_script_import", {"import_id": result["import_id"]}, LocalContext(2))
         self.assertEqual(denied.exception.code, "NOT_FOUND")
         self.assertEqual(
             (await handle("start_script_import", request, self.ctx))["draft_id"], result["draft_id"]
@@ -600,7 +600,7 @@ def test_order():
         with self.assertRaises(ToolError):
             await receive_upload(self.ctx, self.session, [("bad.py", b"other")])
         with self.assertRaises(ToolError):
-            await receive_upload(LocalContext(self.path, 2), self.session, [("leak.csv", b"x")])
+            await receive_upload(LocalContext(2), self.session, [("leak.csv", b"x")])
         failed = await handle(
             "start_script_import",
             {"request_id": "bad", "project_id": 1, "file_id": result["main_file_id"]},
@@ -929,7 +929,7 @@ requests.get('http://example.test:8080/list', allow_redirects=False)
 
         :return: 无
         """
-        from applications.mcp.draft_rules import safe_template
+        from applications.mcp.services.drafts.rules import safe_template
 
         source = b"""<jmeterTestPlan><hashTree><TestPlan>
         <elementProp name="TestPlan.user_defined_variables"><collectionProp name="Arguments.arguments">
@@ -1107,6 +1107,39 @@ requests.get('http://example.test:8080/list', allow_redirects=False)
                 codes = [issue["code"] for issue in result["issues"] if issue["severity"] == "blocking"]
                 self.assertEqual("HTTP_SCOPE_UNSUPPORTED" in codes, ignore == "true")
 
+    async def test_csv_special_values_opt_in(self) -> None:
+        """验证CSV特殊值仅在显式开启时展开并且切换模式不能复用旧回执。
+
+        :return: 无
+        """
+        src = b"""<jmeterTestPlan><hashTree><TestPlan/><hashTree><ThreadGroup>
+        <elementProp name="ThreadGroup.main_controller"><stringProp name="LoopController.loops">4</stringProp></elementProp>
+        </ThreadGroup><hashTree><CSVDataSet><stringProp name="filename">codes.csv</stringProp></CSVDataSet><hashTree/>
+        <HTTPSamplerProxy><stringProp name="HTTPSampler.domain">fixture.test</stringProp>
+        <stringProp name="HTTPSampler.path">/echo?code=${code}&amp;fixed=x</stringProp></HTTPSamplerProxy><hashTree/>
+        </hashTree></hashTree></hashTree></jmeterTestPlan>"""
+        markers = ["#不发送", "#NULL", "#空字符串", "#单个空格"]
+        files = [("case.jmx", src), ("codes.csv", "\n".join(["code", *markers]).encode())]
+        upload = await receive_upload(self.ctx, self.session, files)
+        req = {"project_id": 1, "file_id": upload["main_file_id"], "dependencies": upload["dependencies"],
+               "request_id": "literal"}
+        initial = await handle("start_script_import", req, self.ctx)
+        draft = await self.ctx.store.get("draft", initial["draft_id"])
+        self.assertEqual(draft["scripts"][0]["session_variables"][0]["value"], markers)
+        retry = await handle("start_script_import", {**req, "csv_special_values": False}, self.ctx)
+        self.assertEqual(initial["draft_id"], retry["draft_id"])
+        with self.assertRaises(ToolError) as conflict:
+            await handle("start_script_import", {**req, "csv_special_values": True}, self.ctx)
+        self.assertEqual(conflict.exception.code, "REQUEST_KEY_REUSED")
+        converted = await handle("start_script_import", {
+            **req, "request_id": "special", "csv_special_values": True,
+        }, self.ctx)
+        current = await self.ctx.store.get("draft", converted["draft_id"])
+        steps = current["scripts"][0]["steps"]
+        self.assertEqual([s["request"]["query"] for s in steps], [
+            {"fixed": "x"}, {"code": "", "fixed": "x"}, {"code": "", "fixed": "x"}, {"code": " ", "fixed": "x"},
+        ])
+
     async def test_csv_rows_merge_and_emit_actual_query(self) -> None:
         """验证补件合并保留手工修订并用真实引擎依次发送原始行值。
 
@@ -1200,7 +1233,7 @@ requests.get('http://example.test:8080/list', allow_redirects=False)
 
         :return: 无
         """
-        marker = self.path.parent / "marker"
+        marker = self.directory / "marker"
         src = f"""import requests
 from random import uniform as draw
 from datetime import date,timedelta

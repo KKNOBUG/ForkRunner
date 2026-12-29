@@ -1,5 +1,7 @@
 """为每次委托运行隔离已确认的快照和变量绑定。"""
 
+import hashlib
+import json
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -38,6 +40,16 @@ CLEANUP_CODE = """def run() -> dict:
     return {k: None for k in session_variables if not k.startswith('可用') and k not in keep}"""
 
 
+def digest(value: Any) -> str:
+    """计算结构化定义的稳定摘要。
+
+    :param value: 可序列化的定义
+    :return: SHA256摘要
+    """
+    payload = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
 def loop_source(fixed: dict, step_code: str, context: Any) -> Any:
     """核对运行时循环数据与预览签名。
 
@@ -48,7 +60,6 @@ def loop_source(fixed: dict, step_code: str, context: Any) -> Any:
     :raises StepExecutionError: 循环未经确认或数据已改变
     """
     from applications.autotest.services.autotest_step_engine import StepExecutionError
-    from ..operation_policy import digest
 
     entry = fixed.get(step_code)
     if entry is None:

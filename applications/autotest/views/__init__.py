@@ -10,6 +10,7 @@ from .autotest_detail_view import autotest_detail
 from .autotest_env_config_view import autotest_env_config
 from .autotest_env_view import autotest_env
 from .autotest_http_xml_test_view import autotest_http_xml_test
+from .autotest_integration_view import autotest_integration
 from .autotest_open_api_step_view import autotest_open_api_step
 from .autotest_project_view import autotest_project
 from .autotest_report_view import autotest_report
@@ -22,6 +23,7 @@ from .autotest_tool_view import autotest_tool
 autotest = APIRouter()
 
 # tags 取 ResourceTag.xx.desc 唯一事实源
+autotest.include_router(autotest_integration, prefix="/integration", tags=[ResourceTag.CASE.desc])
 autotest.include_router(autotest_case, prefix="/case", tags=[ResourceTag.CASE.desc])
 autotest.include_router(autotest_case_transfer, prefix="/case/transfer", tags=[ResourceTag.CASE.desc])
 autotest.include_router(autotest_step, prefix="/step", tags=[ResourceTag.STEP.desc])

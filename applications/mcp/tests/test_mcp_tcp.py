@@ -1,18 +1,20 @@
 """验证TCP草稿到原生步骤的转换和发布权限。"""
 
-from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase
 
 from pydantic import ValidationError
 from tortoise import Tortoise
 
+from applications.mcp.tests.mysql_fixture import setup_mysql
 from applications.autotest.dependencies import get_autotest_api_services
-from applications.mcp.draft_compile import check_step, compile_step
-from applications.mcp.draft_copy import copy_node
-from applications.mcp.draft_flow import verify_samples
-from applications.mcp.draft_publisher import publish
-from applications.mcp.draft_schema import Save, Step, Verify, dump
-from applications.mcp.drafts import handle
+from applications.mcp.services.drafts.validation import check_step
+from applications.mcp.services.drafts.compiler import compile_step
+from applications.mcp.services.drafts.copy import copy_node
+from applications.mcp.services.drafts.verification import verify_samples
+from applications.mcp.services.drafts.publisher import publish
+from applications.mcp.schemas.draft_schema import Save, Verify, dump
+from applications.mcp.schemas.step_schema import Step
+from applications.mcp.services.drafts.handler import handle
 from applications.mcp.errors import ToolError
 from applications.autotest.models.autotest_env_config_model import AutoTestEnvBindModel, AutoTestEnvConfigModel
 from applications.autotest.models.autotest_env_model import AutoTestEnvModel
@@ -141,16 +143,9 @@ class TcpDraftTests(IsolatedAsyncioTestCase):
 
         :return: 无
         """
-        modules = ["case", "step", "project", "tag", "env", "env_config", "data_source"]
-        await Tortoise.init(
-            db_url="sqlite://:memory:",
-            modules={"models": ["applications.autotest.models.autotest_" + m + "_model" for m in modules]},
-        )
-        self.addAsyncCleanup(Tortoise.close_connections)
+        await setup_mysql(self)
         await Tortoise.generate_schemas()
-        directory = TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        ctx = Context(directory.name)
+        ctx = Context()
         owner = "MCPTEST"
         self.addCleanup(CTX_USERNAME.reset, CTX_USERNAME.set(owner))
         restricted = DataScope(owner, frozenset(), frozenset(), frozenset(), _owner_depts={"OTHER": 2, owner: 1})

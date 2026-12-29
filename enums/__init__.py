@@ -3,6 +3,7 @@ from .app_enum import Code, Message, Status
 from .autotest_enum import (
     AutoTestCaseAttr,
     AutoTestCaseType,
+    AutoTestScriptGenerateMode,
     PUBLIC_CASE_TYPES,
     NO_TAG_CASE_TYPES,
     AutoTestLoopMode,
@@ -47,6 +48,7 @@ __all__ = (
     Status,
     AutoTestCaseAttr,
     AutoTestCaseType,
+    AutoTestScriptGenerateMode,
     PUBLIC_CASE_TYPES,
     NO_TAG_CASE_TYPES,
     AutoTestLoopMode,

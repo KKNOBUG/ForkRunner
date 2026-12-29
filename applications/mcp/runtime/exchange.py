@@ -4,10 +4,10 @@ from functools import partial
 from typing import Any, Callable, Optional
 
 from applications.autotest.services.autotest_runtime.context import ExchangeContext
-from ..draft_expectations import resolve_matrix_expectations as resolve_matrix_expectations
-from ..operation_json import render_json
-from ..services.autotest_jmeter_json import JSON_PREFIX, extract_json_rows, stale_json_keys
-from ..services.autotest_jmeter_regex import PREFIX, extract_regex
+from .expectations import resolve_matrix_expectations as resolve_matrix_expectations
+from .json_body import render_json
+from .extractors.json import JSON_PREFIX, extract_json_rows, stale_json_keys
+from .extractors.regex import PREFIX, extract_regex
 from .response import ResponseHeaders
 
 # 未匹配且无默认值时跳过写入，平台原有的空值仍照常写入。

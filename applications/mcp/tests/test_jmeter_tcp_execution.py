@@ -6,6 +6,7 @@ from xml.sax.saxutils import escape
 
 from tortoise import Tortoise
 
+from applications.mcp.tests.mysql_fixture import setup_mysql
 from applications.autotest.dependencies import get_autotest_api_services
 from applications.autotest.models.autotest_env_config_model import AutoTestEnvBindModel, AutoTestEnvConfigModel
 from applications.autotest.models.autotest_env_model import AutoTestEnvModel
@@ -15,10 +16,9 @@ from applications.autotest.schemas.autotest_step_schema import (
     AutoTestTcpDebugRequest,
     StepVariablesBase,
 )
-from applications.mcp.services.autotest_jmeter_import import import_jmeter_preview
+from applications.mcp.services.jmeter.parser import import_jmeter_preview
 from applications.autotest.services.autotest_step_debug_service import StepDebugService
 from applications.autotest.services.autotest_step_engine import AutoTestStepExecutionEngine, StepExecutionContext
-from configure import PROJECT_CONFIG
 from services import CTX_USERNAME, DataScope
 
 
@@ -160,8 +160,7 @@ class JmeterTcpExecutionTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(first["tcp_hex_string"])
             self.assertEqual(first["tcp_encoding"], "UTF-8")
             self.assertEqual(first["tcp_request_end_symbol"], r"\r\n")
-            await Tortoise.init(db_url="sqlite://:memory:", modules={"models": PROJECT_CONFIG.APPLICATIONS_MODELS})
-            self.addAsyncCleanup(Tortoise.close_connections)
+            await setup_mysql(self)
             await Tortoise.generate_schemas()
             owner = CTX_USERNAME.set("IMPORTER")
             self.addCleanup(CTX_USERNAME.reset, owner)

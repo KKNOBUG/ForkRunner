@@ -6,22 +6,24 @@ import hashlib
 import json
 import re
 import secrets
-import tempfile
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
+from starlette.datastructures import Headers
 from tortoise import Tortoise
 
-from applications.mcp import context
-from applications.mcp.http import create_app
-from applications.mcp.oauth import digest
-from applications.mcp.store import user_store
+from applications.mcp.tests.mysql_fixture import setup_mysql
+from applications.mcp.services import platform_context as context
+from applications.mcp.http import _gateway_origin, create_app
+from applications.mcp.route_policy import MCP_PATH
+from applications.mcp.settings import GATEWAY_ORIGIN, GATEWAY_PORT, LOOPBACK
+from applications.mcp.auth.oauth import digest
+from applications.mcp.storage.store import user_store
 from applications.autotest.models.autotest_project_model import AutoTestProjectModel
 from applications.base.schemas.token_schema import JWTPayload
 from applications.user.models.user_model import User
@@ -31,27 +33,71 @@ from core.initializations.permission_contract import bind_route_contracts, valid
 from services.password import create_access_token
 
 
+class GatewayRejectionTest(unittest.IsolatedAsyncioTestCase):
+    def test_connection_rejection_reasons(self) -> None:
+        """验证连接信息缺失或地址不合规时只记录首个拒绝原因。
+
+        :return: 无
+        """
+        local = (LOOPBACK, GATEWAY_PORT)
+        for server, client, reason in (
+            (None, None, "server_missing"),
+            ((LOOPBACK, GATEWAY_PORT + 1), None, "port_mismatch"),
+            (("::1", GATEWAY_PORT), None, "invalid_server_ipv4"),
+            (("0.0.0.0", GATEWAY_PORT), None, "unspecified_server_ip"),
+            (("127.0.0.2", GATEWAY_PORT), local, "loopback_origin_mismatch"),
+            (local, None, "client_missing"),
+            (local, ("192.0.2.2", 12345), "loopback_client_mismatch"),
+        ):
+            headers = Headers({"host": f"{server[0]}:{server[1]}"}) if server else Headers()
+            with self.subTest(reason=reason), self.assertLogs("applications.mcp.http", "WARNING") as logs:
+                self.assertIsNone(_gateway_origin({"server": server, "client": client}, headers))
+            self.assertEqual(len(logs.output), 1)
+            self.assertIn(f"[MCP-403] reason={reason}", logs.output[0])
+
+    async def test_rejection_logs_exclude_request_secrets(self) -> None:
+        """验证拒绝响应保持为空且日志不含请求凭据或上传标识。
+
+        :return: 无
+        """
+        marker = secrets.token_hex(16)
+        host = f"192.0.2.10:{GATEWAY_PORT}"
+        transport = httpx.ASGITransport(app=create_app(), client=("172.18.0.5", 50100))
+        async with httpx.AsyncClient(transport=transport, base_url=f"http://{host}") as client:
+            for path, headers, reason in (
+                (MCP_PATH, [], "host_missing"),
+                (MCP_PATH, [("host", marker)], "host_mismatch"),
+                (MCP_PATH, [("host", host), ("host", marker)], "host_duplicate"),
+                (MCP_PATH, [("origin", marker)], "origin_mismatch"),
+                (MCP_PATH, [("origin", f"http://{host}"), ("origin", marker)], "origin_duplicate"),
+                (f"/consent/{marker}", [], "remote_path_forbidden"),
+                (f"/zsj/autotest/mcp/upload/{marker}", [], "upload_origin_missing"),
+            ):
+                request = client.build_request("POST", path, headers=headers, params={"token": marker}, content=marker)
+                request.headers["authorization"] = f"Bearer {marker}"
+                request.headers["cookie"] = f"session={marker}"
+                if reason == "host_missing":
+                    del request.headers["host"]
+                with self.subTest(reason=reason), self.assertLogs("applications.mcp.http", "WARNING") as logs:
+                    response = await client.send(request)
+                self.assertEqual((response.status_code, response.content), (403, b""))
+                self.assertEqual(response.headers["x-mcp-error"], "ORIGIN_REJECTED")
+                self.assertEqual(len(logs.output), 1)
+                self.assertIn(f"[MCP-403] reason={reason}", logs.output[0])
+                self.assertNotIn(marker, logs.output[0])
+            with self.assertNoLogs("applications.mcp.http", "WARNING"):
+                self.assertEqual((await client.post(MCP_PATH, json={})).status_code, 401)
+
+
 class GatewayTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         """初始化独立状态库与临时平台账号。
 
         :return: 无
         """
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
-        self.origin = "http://localhost:9060"
-        self.enterContext(
-            patch.multiple(
-                PROJECT_CONFIG,
-                MCP_STORE_BACKEND="sqlite",
-                MCP_PUBLIC_URL=self.origin,
-                MCP_STATE_PATH=str(Path(tmp) / "state.db"),
-                MCP_PLATFORM_URL="http://localhost:8518",
-                AUTH_SECRET_KEY=secrets.token_hex(48),
-                MCP_OAUTH_REDIRECT_URIS=["https://dify.example.org/console/api/mcp/oauth/callback"],
-            )
-        )
-        await Tortoise.init(db_url="sqlite://:memory:", modules={"models": PROJECT_CONFIG.APPLICATIONS_MODELS})
-        self.addAsyncCleanup(Tortoise.close_connections)
+        self.origin = GATEWAY_ORIGIN
+        self.enterContext(patch.object(PROJECT_CONFIG, "AUTH_SECRET_KEY", secrets.token_hex(48)))
+        await setup_mysql(self)
         await Tortoise.generate_schemas()
         bind_route_contracts(platform_app)
         validate_route_contracts(platform_app)
@@ -102,8 +148,6 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
         from applications.department.models.dept_model import Department
         from enums import BuiltinRoleCode, DataScopeEnum
 
-        async with Tortoise.get_connection("default").acquire_connection() as connection:
-            await connection.create_function("LEFT", 2, lambda value, size: value[:size])
         await Role.create(code=BuiltinRoleCode.USER.value, name="普通用户", select_scope=DataScopeEnum.ALL)
         dept = await Department.create(code="MCP_TEST", name="测试部门")
         self.assertEqual(validate_route_contracts(platform_app), [])
@@ -135,9 +179,9 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
         :return: 客户端标识和授权结果
         """
         callback = "http://127.0.0.1:4381/callback"
-        resource = {"resource": self.origin + "/mcp"}
+        resource = {"resource": self.origin + MCP_PATH}
         if dify:
-            callback = "https://dify.example.org/console/api/mcp/oauth/callback"
+            callback = "http://127.0.0.1:4381/console/api/mcp/oauth/callback"
             resource = {}
         response = await self.client.post(
             "/register",
@@ -168,7 +212,7 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
         consent = result.headers["location"]
         form = await self.client.get(consent)
         self.assertIn('<div class="service">ScriptRunner</div>', form.text)
-        self.assertIn(f'<code>{self.origin}/mcp</code>', form.text)
+        self.assertIn(f'<code>{self.origin}{MCP_PATH}</code>', form.text)
         self.assertNotIn('name="username"', form.text)
         self.assertNotIn('name="password"', form.text)
         self.assertIn('name="token"', form.text)
@@ -176,8 +220,16 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
         nonce = re.search(r'<style nonce="([^"]+)"', form.text).group(1)
         self.assertIn(f"style-src 'nonce-{nonce}'", form.headers["content-security-policy"])
         if dify:
-            denied = await self.client.post(consent, headers={"origin": self.origin}, data={"token": "invalid"})
-            self.assertEqual(denied.status_code, 403)
+            csrf = re.search(r'name="csrf" value="([^"]+)"', form.text).group(1)
+            for headers, value, reason in (
+                ({"origin": self.origin, "cookie": ""}, csrf, "consent_csrf_cookie_missing"),
+                ({"origin": self.origin}, "", "consent_csrf_mismatch"),
+                ({}, csrf, "consent_origin_mismatch"),
+            ):
+                with self.assertLogs("applications.mcp.auth.oauth", "WARNING") as logs:
+                    denied = await self.client.post(consent, headers=headers, data={"token": "invalid", "csrf": value})
+                self.assertEqual((denied.status_code, denied.text), (403, "授权请求来源无效"))
+                self.assertEqual([row.getMessage() for row in logs.records], [f"[MCP-403] reason={reason}"])
             for invalid in ({"username": "somebody", "password": "unused"}, {"token": self.platform_token},
                             {"token": "invalid"}, {"token": ""}):
                 csrf = re.search(r'name="csrf" value="([^"]+)"', form.text).group(1)
@@ -225,14 +277,159 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(self.whitelist_token, str(await user_store(0).list("oauth_refresh")))
         return {"client_id": client_id, "grant_type": "refresh_token", "refresh_token": tokens["refresh_token"]}
 
+    async def test_zsj_permissions(self) -> None:
+        """在隔离库重复执行权限脚本并用普通账号与白名单令牌调用新接口。
+
+        :return: 无
+        """
+        from pathlib import Path
+        from tortoise import connections
+        from applications.base.models.role_model import Role
+        from applications.base.models.router_model import Router
+        from applications.mcp.gateway.dispatch import dispatch
+
+        await self.setup_whitelist()
+        regular = await User.create(username="mcp_regular", password="unused", alias="普通账号")
+        role = await Role.get(code="Users")
+        await regular.roles.add(role)
+        token = create_access_token(data=JWTPayload(
+            user_id=regular.id, username=regular.username, is_superuser=False, state=0,
+            token_version=regular.token_version, exp=datetime.now(timezone.utc) + timedelta(minutes=10),
+        ))
+        expected = {r.path for r in platform_app.routes if r.path.startswith("/zsj/") and "POST" in r.methods}
+        self.assertEqual(len(expected), 13)
+        self.assertEqual(MCP_PATH, "/zsj/autotest/mcp/")
+        self.assertTrue(all(path.startswith(MCP_PATH) for path in expected))
+        self.assertEqual(set(await role.routers.filter(path__startswith="/zsj/").values_list("path", flat=True)), expected)
+        await Router.filter(path__startswith="/zsj/").delete()
+        custom = await Role.create(code="McpTest", name="迁移测试")
+        await Router.bulk_create([
+            Router(method="POST", path=path, summary="导入历史测试", tags="自动化测试:用例")
+            for path in ("/yk/autotest/case/import_jmeter_preview", "/zsj/autotest/case/import_jmeter_preview",
+                         "/zsj/autotest/mcp_runtime/run_validate")
+        ])
+        await custom.routers.add(*await Router.filter(summary="导入历史测试"))
+        sql = (Path(__file__).resolve().parents[1] / "scripts/mcp_permissions.sql").read_text()
+        db = connections.get("default")
+        await db.execute_script(sql)
+        await db.execute_script(sql)
+        migrated = await custom.routers.filter(path__startswith=MCP_PATH).values_list("path", flat=True)
+        self.assertCountEqual(migrated, [MCP_PATH + "case/import_jmeter_preview", MCP_PATH + "runtime/run_validate"])
+        for credential in (token, self.whitelist_token):
+            async with context.platform_context(credential) as ctx:
+                self.assertEqual({p[4:] for p in ctx.routes if p.startswith("post/zsj/")}, expected)
+                saved = await dispatch("prepare_script", {
+                    "request_id": "zsj", "project_id": self.project.id,
+                    "scripts": [{"script_key": "draft", "name": "检查授权", "steps": [
+                        {"step_key": "calc", "kind": "python", "name": "计算", "python_expression": "{'value': 1+1}"}
+                    ]}],
+                }, ctx)
+                self.assertEqual(saved["state"], "published")
+        async with self.gateway.app.router.lifespan_context(self.gateway.app):
+            reply = await self.rpc(MCP_PATH, token, "tools/call", {
+                "name": "prepare_script", "arguments": {
+                    "request_id": "bearer", "project_id": self.project.id, "draft_only": True,
+                    "scripts": [{"script_key": "test", "name": "普通账号建稿", "steps": [
+                        {"step_key": "value", "name": "计算", "kind": "python", "python_expression": "{'x': 42}"}
+                    ]}],
+                },
+            })
+            self.assertTrue(reply.json()["result"]["structuredContent"]["ok"])
+            denied = await self.rpc(MCP_PATH, token, "tools/call", {"name": "run_script", "arguments": {}})
+            self.assertEqual(denied.json()["result"]["structuredContent"]["error"]["code"], "FORBIDDEN")
+            await regular.roles.clear()
+            self.assertEqual((await self.rpc(MCP_PATH, token, "tools/list", {})).status_code, 401)
+        await self.user.roles.clear()
+        await db.execute_script(sql)
+        await db.execute_script(sql)
+        async with context.platform_context(self.whitelist_token) as ctx:
+            self.assertEqual({p[4:] for p in ctx.routes if p.startswith("post/zsj/")},
+                             {path for path in expected if "/mcp/runtime/" not in path})
+        self.assertEqual((await self.native.post("/yk/base/router/refresh")).json()["code"], "000000")
+        self.assertEqual(validate_route_contracts(platform_app), [])
+
+    async def test_python_database_draft(self) -> None:
+        """核对自然语言生成的查询与代码经过平台发布后仍可回读。
+
+        :return: 无
+        """
+        from applications.mcp.errors import ToolError
+        from applications.mcp.gateway.dispatch import dispatch
+        from applications.autotest.models.autotest_env_model import AutoTestEnvModel
+        from applications.autotest.models.autotest_env_config_model import AutoTestEnvBindModel, AutoTestEnvConfigModel
+        from applications.mcp.tests.test_jmeter_jdbc import CONFIG
+
+        await self.native.post("/yk/base/router/refresh")
+        project = self.project.id
+        env = await AutoTestEnvModel.create(env_name="dev")
+        binding = await AutoTestEnvBindModel.create(env_enum=env, project_id=project, env_type="DB", created_user=self.user.username)
+        row = {k: v for k, v in CONFIG.items() if k not in {"project_id", "project_name", "env_name", "env_id", "config_id"}}
+        cfg = await AutoTestEnvConfigModel.create(env_bind=binding, project_id=project, created_user=self.user.username, **row)
+        async with context.platform_context(self.platform_token) as ctx:
+            directory = await dispatch("get_script_context", {"kind": "configs", "config_type": "DB", "project_id": project}, ctx)
+            self.assertEqual(directory["items"][0]["env_id"], binding.id)
+            self.assertNotIn("config_host", str(directory))
+            steps = [
+                {"step_key": "init", "name": "初始化", "kind": "python", "python_expression": "{'orderId': '42'}"},
+                {"step_key": "read", "name": "读取订单", "kind": "database",
+                 "database": {"sql": "SELECT '${orderId}'", "columns": ["receipt"], "config_name": "orders"}},
+                {"step_key": "calc", "name": "计算", "kind": "python",
+                 "python_expression": "{'total': int(session_variables.get('receipt_1')) + 1}"},
+            ]
+            args = {"request_id": "python-db", "project_id": project, "env_name": "dev",
+                    "scripts": [{"script_key": "order", "name": "订单计算", "steps": steps}]}
+            saved = await dispatch("prepare_script", args, ctx)
+            self.assertEqual(saved["state"], "published", saved.get("issues"))
+            tree = await ctx.api("GET", "/yk/autotest/step/tree", params={"case_id": saved["cases"][0]["case_id"]})
+            self.assertIn("def run()", tree[0]["code"])
+            self.assertEqual(tree[1]["database_operates"][0]["config_id"], cfg.id)
+            self.assertIn("receipt_1", tree[2]["code"])
+            await self.execute_query_draft(saved["cases"][0]["case_id"], tree, binding.id)
+            for invalid in (dict(steps[0], python_expression="{'x': open('file')}"),
+                            dict(steps[1], database={"columns": ["x"], "sql": "DELETE FROM orders"}),
+                            dict(steps[0], jmeter={"code": "pass"})):
+                with self.assertRaises(ToolError) as caught:
+                    await dispatch("prepare_script", {**args, "scripts": [dict(args["scripts"][0], steps=[invalid])]}, ctx)
+                self.assertEqual(caught.exception.code, "INVALID_ARGUMENT")
+
+    async def execute_query_draft(self, case_id: int, tree: list[dict], env_id: int) -> None:
+        """用隔离库和平台原生执行器核对发布步骤的参数传递。
+
+        :param case_id: 已发布的用例主键
+        :param tree: 平台回读的步骤
+        :param env_id: 数据库绑定主键
+        :return: 无
+        """
+        import os
+        from unittest.mock import AsyncMock
+        import aiomysql
+        from applications.autotest.schemas.autotest_step_schema import AutoTestStepTreeUpdateItem
+        from applications.autotest.services.autotest_step_engine import (
+            DataBaseStepExecutor, PythonStepExecutor, StepExecutionContext,
+        )
+
+        steps = [AutoTestStepTreeUpdateItem.model_validate(node) for node in tree]
+        refs = {f"{steps[1].step_id}_@@0": {"env_id": env_id, "config_type": "DB", "config_mode": "orders"}}
+        runtime = StepExecutionContext(case_id, "test", steps_execute_config=refs)
+        await runtime.preload_execute_configs()
+        pool = await aiomysql.create_pool(unix_socket=os.environ["MCP_TEST_MYSQL_SOCKET"], user="root", minsize=1)
+        self.addAsyncCleanup(pool.wait_closed)
+        self.addCleanup(pool.close)
+        with patch("applications.autotest.services.autotest_step_engine.get_app_database_pool") as manager:
+            manager.return_value.get_or_create_pool_by_mode = AsyncMock(return_value=pool)
+            for executor, step in zip((PythonStepExecutor, DataBaseStepExecutor, PythonStepExecutor), steps):
+                result = await executor(step, runtime).execute()
+                self.assertTrue(result.success, result.error)
+        self.assertEqual(runtime.get_variable("total"), 43)
+
     async def test_whitelist_token(self) -> None:
         """核验平台白名单令牌的权限、有效期和后台委托。
 
         :return: 无
         """
         from applications.mcp.errors import ToolError
-        from applications.mcp.import_actor import worker_context
-        from applications.mcp.schedule_grants import schedule_grant_valid
+        from applications.mcp.services.imports.actor import worker_context
+        from applications.mcp.auth.schedule_grants import schedule_grant_valid
         from applications.base.models.role_model import Role
         from applications.user.models.accept_user_model import AcceptUser
 
@@ -257,9 +454,9 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await schedule_grant_valid(delegation, owner))
         await worker_context(owner, actor, user_store(owner), self.project.id)
         async with self.gateway.app.router.lifespan_context(self.gateway.app):
-            self.assertEqual((await self.rpc("/mcp", self.platform_token, "tools/list", {})).status_code, 401)
-            self.assertEqual((await self.rpc("/mcp", token + "x", "tools/list", {})).status_code, 401)
-            response = await self.rpc("/mcp", token, "tools/call", {
+            self.assertEqual((await self.rpc(MCP_PATH, self.platform_token, "tools/list", {})).status_code, 401)
+            self.assertEqual((await self.rpc(MCP_PATH, token + "x", "tools/list", {})).status_code, 401)
+            response = await self.rpc(MCP_PATH, token, "tools/call", {
                 "name": "get_script_context", "arguments": {"kind": "projects", "query": "order"},
             })
             result = response.json()["result"]["structuredContent"]
@@ -268,31 +465,31 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
             restricted = await Role.create(code="MCP_LIMITED", name="无项目访问权限")
             removed = await self.native.post("/user/accept/update", json={"user_id": owner, "role_ids": [restricted.id]})
             self.assertEqual(removed.json()["code"], "000000")
-            denied = await self.rpc("/mcp", token, "tools/call", {
+            denied = await self.rpc(MCP_PATH, token, "tools/call", {
                 "name": "get_script_context", "arguments": {"kind": "projects", "query": "order"},
             })
             self.assertEqual(denied.json()["result"]["structuredContent"]["error"]["code"], "FORBIDDEN")
             await AcceptUser.filter(user_id=owner).update(expire_time=datetime.now(timezone.utc) - timedelta(days=1))
-            self.assertEqual((await self.rpc("/mcp", token, "tools/list", {})).status_code, 401)
+            self.assertEqual((await self.rpc(MCP_PATH, token, "tools/list", {})).status_code, 401)
             self.assertFalse(await schedule_grant_valid(delegation, owner))
             with self.assertRaises(ToolError):
                 await worker_context(owner, actor, user_store(owner), self.project.id)
             renewal = await self.native.post("/user/accept/token_renew", json={"user_id": owner})
             self.assertEqual(renewal.json()["code"], "000000")
-            self.assertEqual((await self.rpc("/mcp", token, "tools/list", {})).status_code, 200)
+            self.assertEqual((await self.rpc(MCP_PATH, token, "tools/list", {})).status_code, 200)
             self.assertTrue(await schedule_grant_valid(delegation, owner))
             revoked = await self.native.post("/user/accept/token_revoke", json={"user_id": owner})
             self.assertEqual(revoked.json()["code"], "000000")
-            self.assertEqual((await self.rpc("/mcp", token, "tools/list", {})).status_code, 401)
+            self.assertEqual((await self.rpc(MCP_PATH, token, "tools/list", {})).status_code, 401)
             reissue = await self.native.post("/user/accept/token_renew", json={"user_id": owner})
             replacement = reissue.json()["data"]["access_token"]
-            self.assertEqual((await self.rpc("/mcp", replacement, "tools/list", {})).status_code, 200)
+            self.assertEqual((await self.rpc(MCP_PATH, replacement, "tools/list", {})).status_code, 200)
             self.assertFalse(await schedule_grant_valid(delegation, owner))
             with self.assertRaises(ToolError):
                 await worker_context(owner, actor, user_store(owner), self.project.id)
             disabled = await self.native.post("/user/accept/update", json={"user_id": owner, "state": 1})
             self.assertEqual(disabled.json()["code"], "000000")
-            self.assertEqual((await self.rpc("/mcp", replacement, "tools/list", {})).status_code, 401)
+            self.assertEqual((await self.rpc(MCP_PATH, replacement, "tools/list", {})).status_code, 401)
 
     async def test_dify_whitelist_delegation(self) -> None:
         """验证Dify授权与直接访问共用白名单撤销和补发规则。
@@ -300,8 +497,8 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
         :return: 无
         """
         from applications.mcp.errors import ToolError
-        from applications.mcp.import_actor import worker_context
-        from applications.mcp.schedule_grants import schedule_grant_valid
+        from applications.mcp.services.imports.actor import worker_context
+        from applications.mcp.auth.schedule_grants import schedule_grant_valid
 
         await self.setup_whitelist()
         client, tokens = await self.exchange_credentials("scripts.read imports.write tasks.schedule", dify=True)
@@ -316,7 +513,7 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
         actor = {"kind": "oauth", "owner": owner, "grant_key": key, "token_version": self.user.token_version}
         async with self.gateway.app.router.lifespan_context(self.gateway.app):
             for credential in (self.whitelist_token, tokens["access_token"]):
-                response = await self.rpc("/mcp", credential, "tools/call", {
+                response = await self.rpc(MCP_PATH, credential, "tools/call", {
                     "name": "get_script_context", "arguments": {"kind": "projects", "query": "order"},
                 })
                 self.assertTrue(response.json()["result"]["structuredContent"]["ok"])
@@ -327,25 +524,171 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
             access = rotated["access_token"]
             self.assertTrue(await schedule_grant_valid(delegation, owner))
             await worker_context(owner, actor, user_store(owner), self.project.id)
-            self.assertEqual((await self.rpc("/mcp", access, "tools/list", {})).status_code, 200)
+            self.assertEqual((await self.rpc(MCP_PATH, access, "tools/list", {})).status_code, 200)
             await self.native.post("/user/accept/token_revoke", json={"user_id": owner})
-            self.assertEqual((await self.rpc("/mcp", access, "tools/list", {})).status_code, 401)
+            self.assertEqual((await self.rpc(MCP_PATH, access, "tools/list", {})).status_code, 401)
             await self.native.post("/user/accept/token_renew", json={"user_id": owner})
-            self.assertEqual((await self.rpc("/mcp", access, "tools/list", {})).status_code, 401)
+            self.assertEqual((await self.rpc(MCP_PATH, access, "tools/list", {})).status_code, 401)
             self.assertEqual((await self.client.post("/token", data=refresh)).json()["error"], "invalid_grant")
             self.assertFalse(await schedule_grant_valid(delegation, owner))
             with self.assertRaises(ToolError):
                 await worker_context(owner, actor, user_store(owner), self.project.id)
+
+    async def test_remote_bearer_access(self) -> None:
+        """验证其他机器使用白名单令牌访问工具以及本机授权边界。
+
+        :return: 无
+        """
+        await self.setup_whitelist()
+        oauth = await self.authorize("scripts.read")
+        remote = f"http://192.0.2.10:{GATEWAY_PORT}"
+        transport = httpx.ASGITransport(app=self.gateway, client=("192.0.2.25", 50100))
+        async with self.gateway.app.router.lifespan_context(self.gateway.app):
+            async with httpx.AsyncClient(transport=transport, base_url=remote) as client:
+                denied = await client.post(MCP_PATH, json={})
+                self.assertEqual(denied.status_code, 401)
+                self.assertEqual(denied.headers["www-authenticate"], "Bearer")
+                for token in (self.platform_token, oauth, self.whitelist_token + "x"):
+                    denied = await client.post(MCP_PATH, headers={"authorization": "Bearer " + token}, json={})
+                    self.assertEqual(denied.status_code, 401)
+                self.assertEqual((await client.post("/register", json={})).status_code, 403)
+                self.assertEqual((await client.get(self.origin + "/authorize")).status_code, 403)
+                for headers in (
+                    {"host": f"example.org:{GATEWAY_PORT}"}, {"host": f"{LOOPBACK}:{GATEWAY_PORT}"},
+                    {"origin": "https://other.test"},
+                    [("origin", remote), ("origin", "https://other.test")],
+                ):
+                    denied = await client.post(MCP_PATH, headers=headers, json={})
+                    self.assertEqual(denied.status_code, 403)
+                client.headers.update({
+                    "authorization": "Bearer " + self.whitelist_token,
+                    "accept": "application/json, text/event-stream",
+                    "origin": remote,
+                    "x-forwarded-host": "other.test",
+                })
+                message = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+                listed = await client.post(MCP_PATH, json=message)
+                self.assertEqual(len(listed.json()["result"]["tools"]), 11)
+                query = {"name": "get_script_context", "arguments": {"kind": "projects", "query": "order"}}
+                reply = await client.post(MCP_PATH, json={**message, "method": "tools/call", "params": query})
+                result = reply.json()["result"]["structuredContent"]
+                self.assertEqual(result["data"]["items"][0]["project_id"], self.project.id)
+                await self.native.post("/user/accept/token_revoke", json={"user_id": self.user.id})
+                self.assertEqual((await client.post(MCP_PATH, json=message)).status_code, 401)
+
+    async def test_platform_cors_and_proxy_upload(self) -> None:
+        """通过平台跨域配置验证代理请求和工具上传的存储位置。
+
+        :return: 无
+        """
+        from tortoise import connections
+        from applications.mcp.storage.store import TABLE
+
+        await self.setup_whitelist()
+        site = "http://runner.test:8080"
+        with patch.multiple(
+            PROJECT_CONFIG, CORS_ORIGINS=[site], CORS_ALLOW_HEADERS=["Authorization", "Content-Type"],
+            CORS_ALLOW_CREDENTIALS=True, CORS_ALLOW_METHODS=["POST"], CORS_EXPOSE_METHODS=["X-Trace"],
+            CORS_MAX_AGE=123,
+        ):
+            app = create_app()
+        transport = httpx.ASGITransport(app=app, client=("192.0.2.25", 50100))
+        async with app.app.router.lifespan_context(app.app), httpx.AsyncClient(
+            transport=transport, base_url=f"http://192.0.2.10:{GATEWAY_PORT}",
+        ) as client:
+            cors = {"origin": site, "host": urlsplit(site).netloc}
+            preflight = await client.options(MCP_PATH, headers={
+                **cors, "access-control-request-method": "POST", "access-control-request-headers": "authorization",
+            })
+            self.assertEqual(preflight.status_code, 200)
+            self.assertEqual(preflight.headers["access-control-allow-origin"], site)
+            self.assertEqual(preflight.headers["access-control-max-age"], "123")
+            self.assertEqual(preflight.headers["access-control-allow-methods"], "POST")
+            self.assertIn("Authorization", preflight.headers["access-control-allow-headers"])
+            self.assertEqual(preflight.headers["access-control-allow-credentials"], "true")
+            self.assertEqual((await client.post(MCP_PATH, headers=cors, json={})).status_code, 401)
+            self.assertEqual((await client.post("/register", headers=cors, json={})).status_code, 403)
+            self.assertEqual((await client.post(MCP_PATH, headers={**cors, "origin": "http://other.test"})).status_code, 403)
+            client.headers.update({"authorization": "Bearer " + self.whitelist_token,
+                                   "accept": "application/json, text/event-stream"})
+            rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/call"}
+            args = {"action": "open", "project_id": self.project.id, "request_id": "proxy-open"}
+            opened = await client.post(MCP_PATH, headers=cors, json={
+                **rpc, "params": {"name": "prepare_script_upload", "arguments": args},
+            })
+            self.assertEqual(opened.headers["access-control-expose-headers"], "X-Trace")
+            session = opened.json()["result"]["structuredContent"]["data"]["upload_session_id"]
+            content = base64.b64encode(b"<jmeterTestPlan/>").decode()
+            # 模拟Dify服务端经上游IP直连，不依赖浏览器上传地址或Origin。
+            upload = await client.post(MCP_PATH, json={**rpc, "params": {
+                "name": "prepare_script_upload", "arguments": {
+                    "action": "upload", "request_id": "proxy-file", "upload_session_id": session,
+                    "files": [{"name": "orders.jmx", "content_base64": content}],
+                },
+            }})
+            self.assertTrue(upload.json()["result"]["structuredContent"]["ok"])
+            record, = await connections.get("default").execute_query_dict(
+                f"SELECT payload, expiry FROM {TABLE} WHERE owner=%s AND kind='upload' AND record_key=%s",
+                [self.user.id, session],
+            )
+            self.assertEqual(json.loads(record["payload"])["files"][0]["content_base64"], content)
+            self.assertAlmostEqual(record["expiry"] - time.time(), 1800, delta=30)
+
+    async def test_remote_upload_and_local_retry(self) -> None:
+        """验证上传会话跨网卡重试时使用当前入口且拒绝非白名单上传。
+
+        :return: 无
+        """
+        await self.setup_whitelist()
+        remote = f"http://192.0.2.10:{GATEWAY_PORT}"
+        token = self.whitelist_token
+        params = {
+            "name": "prepare_script_upload",
+            "arguments": {"action": "open", "project_id": self.project.id, "request_id": "remote-upload"},
+        }
+        async with self.gateway.app.router.lifespan_context(self.gateway.app):
+            first = await self.rpc(MCP_PATH, token, "tools/call", params)
+            local = first.json()["result"]["structuredContent"]["data"]
+            retry = await self.rpc(remote + MCP_PATH, token, "tools/call", params)
+            data = retry.json()["result"]["structuredContent"]["data"]
+            self.assertEqual(local["upload_session_id"], data["upload_session_id"])
+            url = data["upload_page_url"]
+            self.assertEqual(url, remote + "/zsj/autotest/mcp/upload/" + data["upload_session_id"])
+            files = {"file": ("orders.py", b"import requests")}
+            headers = {"origin": remote}
+            denied = await self.client.post(url, headers=headers, data={"token": self.platform_token}, files=files)
+            self.assertEqual(denied.json()["error"]["code"], "UNAUTHENTICATED")
+            uploaded = await self.client.post(url, headers=headers, data={"token": token}, files=files)
+            self.assertEqual(uploaded.json()["data"]["upload_page_url"], url)
+
+    async def test_local_gateway_without_registered_callbacks(self) -> None:
+        """验证默认本机地址和空回调名单的客户端注册范围。
+
+        :return: 无
+        """
+        gateway = create_app()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=gateway), base_url=self.origin) as client:
+            metadata = {"client_name": "local", "token_endpoint_auth_method": "none"}
+            local = await client.post("/register", json={**metadata, "redirect_uris": ["http://127.0.0.1:4000/cb"]})
+            self.assertEqual(local.status_code, 201)
+            remote = await client.post("/register", json={**metadata, "redirect_uris": ["https://example.org/cb"]})
+            self.assertEqual(remote.json()["error"], "invalid_redirect_uri")
+            rejected = await client.get("/.well-known/oauth-protected-resource" + MCP_PATH, headers={"Host": "example.org"})
+            self.assertEqual(rejected.status_code, 403)
+        with patch.object(PROJECT_CONFIG, "SERVER_PORT", 9011):
+            async with context.platform_context(self.platform_token) as ctx:
+                self.assertEqual(str(ctx.client.base_url), "http://127.0.0.1:9011")
+                self.assertEqual(ctx.upload_url("ticket"), self.origin + "/zsj/autotest/mcp/upload/ticket")
 
     async def test_dify_resource_and_callback(self) -> None:
         """校验Dify省略资源时仍须使用允许的回调，且不能指定其他资源。
 
         :return: 无
         """
-        callback = "https://dify.example.org/console/api/mcp/oauth/callback"
+        callback = "http://127.0.0.1:4381/console/api/mcp/oauth/callback"
         metadata = {"client_name": "Dify", "token_endpoint_auth_method": "none"}
         denied = await self.client.post("/register", json={
-            **metadata, "redirect_uris": [callback.replace("dify.example.org", "unknown.example.org")],
+            **metadata, "redirect_uris": ["https://dify.example.org/console/api/mcp/oauth/callback"],
         })
         self.assertEqual(denied.json()["error"], "invalid_redirect_uri")
         other = "http://localhost:4381/callback"
@@ -367,14 +710,14 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
         :return: 无
         """
         from applications.mcp.errors import ToolError
-        from applications.mcp.import_actor import worker_context
-        from applications.mcp.schedule_grants import schedule_grant_valid
+        from applications.mcp.services.imports.actor import worker_context
+        from applications.mcp.auth.schedule_grants import schedule_grant_valid
 
         store = user_store(0)
         old = secrets.token_urlsafe(32)
-        await store.put("oauth_access", digest(old), {"resource": self.origin + "/mcp", "credential": "legacy"})
+        await store.put("oauth_access", digest(old), {"resource": self.origin + MCP_PATH, "credential": "legacy"})
         for token in ("sr_mcp_" + secrets.token_urlsafe(32), old):
-            self.assertEqual((await self.rpc("/mcp", token, "tools/list", {})).status_code, 401)
+            self.assertEqual((await self.rpc(MCP_PATH, token, "tools/list", {})).status_code, 401)
         self.assertFalse(await schedule_grant_valid({"kind": "integration", "key": "legacy"}, self.user.id))
         actor = {"owner": self.user.id, "kind": "integration", "grant_key": "legacy"}
         with self.assertRaises(ToolError):
@@ -416,10 +759,10 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(current["binding_key"], first["binding_key"])
             async with self.gateway.app.router.lifespan_context(self.gateway.app):
                 token = fresh["access_token"]
-                self.assertEqual((await self.rpc("/mcp", token, "tools/list", {})).status_code, 200)
+                self.assertEqual((await self.rpc(MCP_PATH, token, "tools/list", {})).status_code, 200)
                 revoke = {"token": fresh["refresh_token"], "client_id": form["client_id"], "client_secret": ""}
                 self.assertEqual((await self.client.post("/revoke", data=revoke)).status_code, 200)
-                self.assertEqual((await self.rpc("/mcp", token, "tools/list", {})).status_code, 401)
+                self.assertEqual((await self.rpc(MCP_PATH, token, "tools/list", {})).status_code, 401)
             self.assertIsNone(await store.get("oauth_grant", first["binding_key"]))
 
     async def test_retired_resources(self) -> None:
@@ -427,16 +770,16 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
 
         :return: 无
         """
-        challenge = await self.client.get("/mcp")
+        challenge = await self.client.get(MCP_PATH)
         self.assertEqual(challenge.status_code, 401)
         self.assertEqual(challenge.headers["www-authenticate"],
-                         f'Bearer resource_metadata="{self.origin}/.well-known/oauth-protected-resource/mcp"')
+                         f'Bearer resource_metadata="{self.origin}/.well-known/oauth-protected-resource{MCP_PATH}"')
         form = await self.refresh_form("imports.read")
         store = user_store(0)
         key = digest(form["refresh_token"])
         grant = await store.get("oauth_refresh", key)
         self.assertNotIn("binding_key", grant)
-        for path in ("/mcp/scripts", "/mcp/imports"):
+        for path in ("/mcp", "/mcp/scripts", "/mcp/imports"):
             with self.subTest(path=path):
                 self.assertEqual((await self.client.post(path)).status_code, 404)
                 self.assertEqual((await self.client.get("/.well-known/oauth-protected-resource" + path)).status_code, 404)
@@ -449,7 +792,7 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(parse_qs(urlsplit(result.headers["location"]).query)["error"], ["invalid_request"])
                 old = secrets.token_urlsafe(32)
                 await store.put("oauth_access", digest(old), {"resource": resource})
-                self.assertEqual((await self.rpc("/mcp", old, "tools/list", {})).status_code, 401)
+                self.assertEqual((await self.rpc(MCP_PATH, old, "tools/list", {})).status_code, 401)
                 await store.put("oauth_refresh", key, {**grant, "resource": resource})
                 refresh = await self.client.post("/token", data=form)
                 self.assertEqual(refresh.json()["error"], "invalid_grant")
@@ -459,14 +802,14 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
 
         :return: 无
         """
-        from applications.mcp.schedule_grants import schedule_grant_valid
+        from applications.mcp.auth.schedule_grants import schedule_grant_valid
 
         form = await self.refresh_form("tasks.schedule")
         store = user_store(0)
         record = await store.get("oauth_refresh", digest(form["refresh_token"]))
         key = record["binding_key"]
         grant = await store.get("oauth_grant", key)
-        self.assertEqual(grant["resource"], self.origin + "/mcp")
+        self.assertEqual(grant["resource"], self.origin + MCP_PATH)
         delegation = {"kind": "oauth", "key": key, "scope": "tasks.schedule"}
         with patch("time.time", return_value=time.time() + 3600):
             self.assertIsNone(await store.get("oauth_access", record["access_key"]))
@@ -484,7 +827,7 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
 
         :return: 无
         """
-        from applications.mcp.schedule_grants import oauth_grant_valid
+        from applications.mcp.auth.schedule_grants import oauth_grant_valid
 
         form = await self.refresh_form("imports.read imports.write")
         row = await user_store(0).get("oauth_refresh", digest(form["refresh_token"]))
@@ -509,7 +852,7 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
 
         :return: 无
         """
-        from applications.mcp.schedule_grants import oauth_grant_valid
+        from applications.mcp.auth.schedule_grants import oauth_grant_valid
 
         form = await self.refresh_form("imports.read imports.write")
         store = user_store(0)
@@ -525,7 +868,7 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.client.post("/token", data=form)).json()["error"], "invalid_grant")
             self.assertTrue(await oauth_grant_valid(row["binding_key"], self.user.id, "imports.write"))
             async with self.gateway.app.router.lifespan_context(self.gateway.app):
-                self.assertEqual((await self.rpc("/mcp", fresh["access_token"], "tools/list", {})).status_code, 200)
+                self.assertEqual((await self.rpc(MCP_PATH, fresh["access_token"], "tools/list", {})).status_code, 200)
 
     async def test_whitelist_expiry_and_renewal(self) -> None:
         """验证平台令牌到期即阻止访问和刷新，原令牌续签后恢复授权。
@@ -543,11 +886,11 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
         form = {"client_id": client_id, "grant_type": "refresh_token", "refresh_token": tokens["refresh_token"]}
         async with self.gateway.app.router.lifespan_context(self.gateway.app):
             await AcceptUser.filter(**identity).update(expire_time=datetime.now(timezone.utc) - timedelta(days=1))
-            self.assertEqual((await self.rpc("/mcp", tokens["access_token"], "tools/list", {})).status_code, 401)
+            self.assertEqual((await self.rpc(MCP_PATH, tokens["access_token"], "tools/list", {})).status_code, 401)
             self.assertEqual((await self.client.post("/token", data=form)).json()["error"], "invalid_grant")
             renewal = await self.native.post("/user/accept/token_renew", json={**identity, "expire_policy": "永久有效"})
             self.assertEqual(renewal.json()["code"], "000000")
-            self.assertEqual((await self.rpc("/mcp", tokens["access_token"], "tools/list", {})).status_code, 200)
+            self.assertEqual((await self.rpc(MCP_PATH, tokens["access_token"], "tools/list", {})).status_code, 200)
             with patch("time.time", return_value=time.time() + 60 * 86400):
                 self.assertEqual((await self.client.post("/token", data=form)).status_code, 200)
 
@@ -582,6 +925,258 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
             json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
         )
 
+    async def call_whitelist_tool(self, name: str, **arguments: object) -> dict:
+        """使用白名单令牌调用工具并核对两种结果的一致性。
+
+        :param name: 工具名称
+        :param arguments: 调用参数
+        :return: 结构化结果
+        """
+        response = await self.rpc(MCP_PATH, self.whitelist_token, "tools/call", {"name": name, "arguments": arguments})
+        result = response.json()["result"]
+        content = result["structuredContent"]
+        self.assertEqual(result["isError"], not content["ok"])
+        self.assertEqual(json.loads(result["content"][0]["text"]), content)
+        return content
+
+    async def test_extracted_branch_blocks_publication(self) -> None:
+        """验证提取值覆盖初值并阻止失败的样例自动发布。
+
+        :return: 无
+        """
+        from applications.autotest.models.autotest_case_model import AutoTestCaseModel
+
+        await self.setup_whitelist()
+        await self.add_environment("https://orders.invalid", "8443")
+        first = {
+            "kind": "http", "step_key": "first", "name": "first",
+            "request": {"method": "GET", "url": "https://orders.invalid:8443/a"},
+            "extracts": [{"name": "status", "source": "response_json", "expr": "$.status"}],
+        }
+        second = {
+            "kind": "http", "step_key": "second", "name": "second",
+            "request": {"method": "GET", "url": "https://orders.invalid:8443/b"},
+            "assertions": [{"assertion_key": "check", "source": "response_status", "expr": "$",
+                            "op": "等于", "expected": 200}],
+        }
+        branch = {
+            "kind": "if", "step_key": "branch", "name": "branch",
+            "branches": [{"branch_key": "primary", "type": "if", "steps": [second], "condition": {
+                "condition_expr": "${status}", "condition_compare": "等于", "condition_value": "ok",
+            }}],
+        }
+        async with self.gateway.app.router.lifespan_context(self.gateway.app):
+            for initial in ("init", "ok"):
+                reply = await self.call_whitelist_tool(
+                    "prepare_script", request_id=initial, project_id=self.project.id, env_name="集成",
+                    scripts=[{"name": initial, "script_key": "demo", "steps": [first, branch],
+                              "session_variables": [{"key": "status", "value": initial}]}],
+                    samples=[{"step_key": "first", "response": {"body": {"status": "ok"}}},
+                             {"step_key": "second", "response": {"status": 500}}],
+                )
+                self.assertEqual(reply["data"]["state"], "needs_input")
+                failed = next(issue for issue in reply["data"]["issues"] if issue["code"] == "BASELINE_FAILED")
+                self.assertIn("second", failed["affected_keys"])
+        self.assertFalse(await AutoTestCaseModel.all().exists())
+
+    async def test_context_filters_and_missing_fields(self) -> None:
+        """核对列表主键筛选、查询必填字段及资源缺失提示。
+
+        :return: 无
+        """
+        from applications.autotest.models.autotest_case_model import AutoTestCaseModel
+        from enums import AutoTestCaseType
+
+        await self.setup_whitelist()
+        await AutoTestCaseModel.bulk_create([
+            AutoTestCaseModel(case_name=kind.name, case_type=kind, case_project=self.project.id,
+                              created_user=self.user.username, owner_user=self.user.username)
+            for kind in (AutoTestCaseType.PRIVATE_SCRIPT, AutoTestCaseType.PUBLIC_API)
+        ])
+        script = await AutoTestCaseModel.get(case_type=AutoTestCaseType.PRIVATE_SCRIPT)
+        async with self.gateway.app.router.lifespan_context(self.gateway.app):
+            for kind, case_id, expected in (("cases", 99999, []), ("assets", 99999, []),
+                                            ("cases", script.id, [script.id]), ("assets", script.id, [])):
+                result = await self.call_whitelist_tool("get_script_context", kind=kind, case_id=case_id, limit=1)
+                self.assertEqual([row["case_id"] for row in result["data"]["items"]], expected)
+                self.assertIsNone(result["data"]["next_cursor"])
+            for args, field in (({"kind": "task"}, "task_id"), ({"kind": ["projects"]}, "kind"),
+                                ({"kind": "cases", "case_type": "invalid"}, "case_type"),
+                                ({"kind": "configs", "config_type": "DB"}, "project_id")):
+                result = await self.call_whitelist_tool("get_script_context", **args)
+                self.assertEqual(result["error"]["code"], "INVALID_ARGUMENT")
+                self.assertEqual(result["error"]["details"][0]["path"], [field])
+                self.assertIn(field, result["error"]["message"])
+            result = await self.call_whitelist_tool("get_script_context", kind="case", case_id=99999)
+            self.assertEqual(result["error"]["code"], "NOT_FOUND")
+            self.assertIn("用例", result["error"]["message"])
+
+    async def test_step_validation_diagnostics(self) -> None:
+        """核对建稿只展示当前动作的准确字段和安全提示。
+
+        :return: 无
+        """
+        await self.setup_whitelist()
+        async with self.gateway.app.router.lifespan_context(self.gateway.app):
+            for step, field, reason in (
+                ({"kind": "python", "python_expression": "1+1"}, ["python_expression"], "PYTHON_DICT_REQUIRED"),
+                ({"kind": "python", "python_expression": "["}, ["python_expression"], "PYTHON_SYNTAX"),
+                ({"kind": "database", "database": {"columns": ["x", "x"], "sql": "SELECT 1"}},
+                 ["database", "columns"], "DUPLICATE_OUTPUT_COLUMN"),
+                ({"kind": "database", "database": {"columns": ["x"], "sql": "invalid_private_sql"}},
+                 ["database", "sql"], "INVALID_SELECT"),
+            ):
+                result = await self.call_whitelist_tool(
+                    "prepare_script", request_id="bad", project_id=self.project.id,
+                    scripts=[{"name": "sample", "script_key": "demo",
+                              "steps": [{"name": "step", "step_key": "s", **step}]}],
+                    **({"action": "create"} if step["kind"] == "database" else {}),
+                )
+                error = result["error"]
+                self.assertEqual(error["code"], "INVALID_ARGUMENT")
+                self.assertEqual(len(error["details"]), 1)
+                item = error["details"][0]
+                self.assertEqual(item["path"], ["scripts", 0, "steps", 0, *field])
+                self.assertEqual(item["reason"], reason)
+                self.assertIn(item["hint"], error["message"])
+                self.assertNotIn("invalid_private_sql", str(error))
+
+    async def test_legacy_upload_receipt_with_project_alias(self) -> None:
+        """按原有请求签名读取上传会话并核对别名归一化和跨账号隔离。
+
+        :return: 无
+        """
+        await self.setup_whitelist()
+        store = user_store(self.user.id)
+        tool = "prepare_script_upload"
+        request_id = "historical"
+        args = {"action": "open", "request_id": request_id, "project_id": self.project.id}
+        payload = json.dumps(args, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+        key = hashlib.sha256((tool + "/" + request_id).encode()).hexdigest()
+        session = {
+            "project_id": self.project.id, "format": "auto", "files": [], "revision": 1,
+            "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
+        }
+        await store.put("upload", "original", session)
+        await store.put("request", key, {
+            "signature": hashlib.sha256(payload).hexdigest(), "state": "done", "revision": 2,
+            "began": time.time(), "project_ids": [self.project.id], "routes": [], "objects": [],
+            "result": {"upload_session_id": "original"},
+        })
+        async with self.gateway.app.router.lifespan_context(self.gateway.app):
+            replay = await self.call_whitelist_tool(tool, action="open", request_id=request_id, paso="order")
+            self.assertEqual(replay["data"]["upload_session_id"], "original")
+            self.assertEqual(len(await store.list("upload")), 1)
+            conflict = await self.call_whitelist_tool(tool, **args, format="jmeter")
+            self.assertEqual(conflict["error"]["code"], "REQUEST_KEY_REUSED")
+            self.assertIsNone(await user_store(self.user.id + 1).get("request", key))
+
+    async def test_upload_permission_and_expiry_replay(self) -> None:
+        """核对补权后同键可恢复且并发重试不会重复创建会话。
+
+        :return: 无
+        """
+        from applications.base.models.role_model import Role
+        from applications.base.models.router_model import Router
+        from applications.mcp.route_policy import IMPORT_PERMISSION
+
+        await self.setup_whitelist()
+        role = await Role.get(code="Users")
+        route = await Router.get(path=IMPORT_PERMISSION)
+        args = {"request_id": "retry", "action": "open", "project_id": self.project.id}
+        store = user_store(self.user.id)
+        async with self.gateway.app.router.lifespan_context(self.gateway.app):
+            await role.routers.remove(route)
+            denied = await self.call_whitelist_tool("prepare_script_upload", **args)
+            self.assertEqual(denied["error"]["code"], "FORBIDDEN")
+            await role.routers.add(route)
+            results = await asyncio.gather(*(self.call_whitelist_tool("prepare_script_upload", **args) for _ in range(2)))
+            self.assertTrue(any(r["ok"] for r in results))
+            self.assertEqual(len(await store.list("upload")), 1)
+            opened = await self.call_whitelist_tool("prepare_script_upload", **args)
+            key = opened["data"]["upload_session_id"]
+            row = await store.get("upload", key)
+            await store.put("upload", key, {**row, "expires_at": time.time() - 1})
+            expired = await self.call_whitelist_tool("prepare_script_upload", **args)
+            self.assertEqual(expired["error"]["code"], "NOT_FOUND")
+            self.assertIn("request_id", expired["error"]["message"])
+            args["request_id"] = "io"
+            with patch("applications.mcp.gateway.dispatch._invoke", side_effect=OSError("private_io")) as invoke:
+                for _ in range(2):
+                    result = await self.call_whitelist_tool("prepare_script_upload", **args)
+                    self.assertEqual(result["error"]["code"], "RESULT_UNKNOWN")
+                    self.assertNotIn("private_io", str(result))
+                invoke.assert_awaited_once()
+
+    async def test_identity_and_http_errors(self) -> None:
+        """区分身份接口故障和无效凭据并保留协议挑战头。
+
+        :return: 无
+        """
+        from applications.mcp.errors import ToolError
+        from applications.mcp.http import MAX_BODY
+
+        reply = await self.client.post(MCP_PATH, json={})
+        self.assertEqual(reply.status_code, 401)
+        self.assertIn("Bearer", reply.headers["www-authenticate"])
+        self.assertEqual(reply.json()["error"]["code"], "UNAUTHENTICATED")
+        with patch.object(context.PlatformContext, "api", return_value={"user_id": 1}):
+            malformed = await self.rpc(MCP_PATH, self.platform_token, "tools/list", {})
+        self.assertEqual(malformed.status_code, 502)
+        self.assertEqual(malformed.json()["error"]["code"], "IDENTITY_SERVICE_ERROR")
+        large = await self.client.post(MCP_PATH, content=b" " * (MAX_BODY + 1))
+        self.assertEqual(large.status_code, 413)
+        self.assertEqual(large.json()["error"]["details"]["max_bytes"], MAX_BODY)
+        for code, status in (("NOT_FOUND", 502), ("DEPENDENCY_UNAVAILABLE", 503), ("FORBIDDEN", 403)):
+            with patch.object(context.PlatformContext, "api", side_effect=ToolError(code, "private_error")):
+                reply = await self.rpc(MCP_PATH, self.platform_token, "tools/list", {})
+            self.assertEqual(reply.status_code, status)
+            self.assertNotIn("www-authenticate", reply.headers)
+            self.assertNotIn("private_error", reply.text)
+            self.assertTrue(reply.json()["error"]["message"])
+
+    async def test_import_failure_preserves_diagnostics(self) -> None:
+        """验证损坏的JMX在导入和查询时均提供一致的业务失败说明。
+
+        :return: 无
+        """
+        await self.setup_whitelist()
+        async with self.gateway.app.router.lifespan_context(self.gateway.app):
+            session = await self.call_whitelist_tool(
+                "prepare_script_upload", action="open", request_id="open", project_id=self.project.id,
+            )
+            uploaded = await self.call_whitelist_tool(
+                "prepare_script_upload", action="upload", request_id="upload",
+                upload_session_id=session["data"]["upload_session_id"],
+                files=[{"name": "sample.jmx", "content_base64": base64.b64encode(b"<bad>").decode()}],
+            )
+            started = await self.call_whitelist_tool(
+                "start_script_import", request_id="bad", project_id=self.project.id,
+                file_id=uploaded["data"]["main_file_id"],
+            )
+            queried = await self.call_whitelist_tool("get_script_import", import_id=started["data"]["import_id"])
+            for response in (started, queried):
+                self.assertTrue(response["ok"])
+                result = response["data"]
+                self.assertEqual(result["status"], "failed")
+                self.assertIn("XML", result["message"])
+                self.assertEqual(result["reason"], result["issues"][0]["code"])
+                self.assertIn("issues", result["next_action"])
+
+    async def test_oversized_capture_is_not_stored(self) -> None:
+        """验证超限响应样例沿用原失败响应且不写入状态库。
+
+        :return: 无
+        """
+        response = await self.native.post(
+            "/zsj/autotest/mcp/capture/create",
+            json={"project_id": self.project.id, "response": {"status": 200, "body": "x" * 262144}},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["message"], "新增失败, 响应样例超过256 KiB")
+        self.assertIsNone(response.json()["data"])
+        self.assertFalse(await user_store(self.user.id).list("capture"))
+
     async def test_scopes_capture_and_persistent_draft(self) -> None:
         """验证协议握手、路由权限、样例归属及修订幂等。
 
@@ -615,7 +1210,7 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
 
         :return: 无
         """
-        from applications.mcp.dispatch import dispatch
+        from applications.mcp.gateway.dispatch import dispatch
         from applications.mcp.errors import ToolError
         from applications.autotest.models.autotest_env_config_model import AutoTestEnvConfigModel
 
@@ -687,7 +1282,7 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
 
         :return: 无
         """
-        from applications.mcp.dispatch import dispatch
+        from applications.mcp.gateway.dispatch import dispatch
         from applications.mcp.errors import ToolError
         from applications.autotest.models.autotest_env_config_model import AutoTestEnvBindModel, AutoTestEnvConfigModel
         from applications.autotest.models.autotest_env_model import AutoTestEnvModel
@@ -756,9 +1351,9 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
 
         :return: 无
         """
-        from applications.mcp.dispatch import dispatch
-        from applications.mcp.draft_copy import copy_node
-        from applications.mcp.draft_rules import read_rule
+        from applications.mcp.gateway.dispatch import dispatch
+        from applications.mcp.services.drafts.copy import copy_node
+        from applications.mcp.services.drafts.rules import read_rule
         from applications.autotest.models.autotest_step_model import AutoTestStepModel
         from applications.autotest.services.autotest_runtime.exchange.extractors import Extractors
 
@@ -817,7 +1412,7 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
 
         :return: 无
         """
-        from applications.mcp.dispatch import dispatch
+        from applications.mcp.gateway.dispatch import dispatch
         from applications.mcp.errors import ToolError
         from applications.autotest.models.autotest_case_model import AutoTestCaseModel
 
@@ -854,7 +1449,7 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
 
         :return: 无
         """
-        from applications.mcp.dispatch import dispatch
+        from applications.mcp.gateway.dispatch import dispatch
         from applications.autotest.models.autotest_case_model import AutoTestCaseModel
 
         await self.native.post("/yk/base/router/refresh")
@@ -888,8 +1483,8 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
 
         :return: 无
         """
-        from applications.mcp.catalog import catalog
-        from applications.mcp.dispatch import dispatch
+        from applications.mcp.gateway.catalog import catalog
+        from applications.mcp.gateway.dispatch import dispatch
         from applications.autotest.models.autotest_env_model import AutoTestEnvModel
         from applications.autotest.models.autotest_env_config_model import AutoTestEnvConfigModel
 
@@ -932,7 +1527,7 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
 
         :return: 无
         """
-        from applications.mcp.dispatch import dispatch
+        from applications.mcp.gateway.dispatch import dispatch
         from applications.mcp.errors import ToolError
         from applications.autotest.models.autotest_env_config_model import AutoTestEnvConfigModel
 
@@ -969,7 +1564,7 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
 
         :return: 无
         """
-        from applications.mcp.dispatch import dispatch
+        from applications.mcp.gateway.dispatch import dispatch
         from applications.mcp.errors import ToolError
 
         await self.native.post("/yk/base/router/refresh")
@@ -1028,7 +1623,7 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
 
         :return: 无
         """
-        from applications.mcp.dispatch import dispatch
+        from applications.mcp.gateway.dispatch import dispatch
         from applications.mcp.errors import ToolError
 
         await self.native.post("/yk/base/router/refresh")
@@ -1084,7 +1679,7 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
 
         :return: 无
         """
-        from applications.mcp.dispatch import dispatch
+        from applications.mcp.gateway.dispatch import dispatch
         from applications.mcp.errors import ToolError
 
         await self.native.post("/yk/base/router/refresh")
@@ -1161,7 +1756,7 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
                 :return: 业务数据
                 """
                 reply = await self.rpc(
-                    "/mcp", token, "tools/call", {"name": name, "arguments": args}
+                    MCP_PATH, token, "tools/call", {"name": name, "arguments": args}
                 )
                 out = reply.json()["result"]["structuredContent"]
                 self.assertTrue(out["ok"], out.get("error"))
@@ -1173,7 +1768,7 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
                 for value, code in ((None, "EMPLOYEE_NO_REQUIRED"), ("  ", "EMPLOYEE_NO_REQUIRED"),
                                     (123, "INVALID_ARGUMENT"), ("invalid/value", "INVALID_ARGUMENT")):
                     args = opening if value is None else {**opening, "employee_no": value}
-                    reply = await self.rpc("/mcp", token, "tools/call", {
+                    reply = await self.rpc(MCP_PATH, token, "tools/call", {
                         "name": "prepare_script_upload", "arguments": args,
                     })
                     error = reply.json()["result"]["structuredContent"]["error"]
@@ -1185,12 +1780,12 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(await user_store(self.user.id).list("request"))
                 opening["employee_no"] = " 00127 "
             else:
-                forged = await self.rpc("/mcp", token, "tools/call", {
+                forged = await self.rpc(MCP_PATH, token, "tools/call", {
                     "name": "prepare_script_upload", "arguments": {**opening, "employee_no": "00127"},
                 })
                 self.assertEqual(forged.json()["result"]["structuredContent"]["error"]["code"], "INVALID_ARGUMENT")
             for extra in ({}, {"project_name": "不存在的应用"}):
-                reply = await self.rpc("/mcp", token, "tools/call", {
+                reply = await self.rpc(MCP_PATH, token, "tools/call", {
                     "name": "prepare_script_upload", "arguments": {**opening, **extra},
                 })
                 error = reply.json()["result"]["structuredContent"]["error"]
@@ -1208,7 +1803,7 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(opened.get("operator"), expected if shared else None)
             self.assertEqual(opened, await call("prepare_script_upload", **opening))
             if shared:
-                changed = await self.rpc("/mcp", token, "tools/call", {
+                changed = await self.rpc(MCP_PATH, token, "tools/call", {
                     "name": "prepare_script_upload", "arguments": {**opening, "employee_no": "00228"},
                 })
                 self.assertEqual(changed.json()["result"]["structuredContent"]["error"]["code"], "REQUEST_KEY_REUSED")
@@ -1259,7 +1854,7 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
             config = AutoTestEnvConfigModel.filter(project_id=project)
             self.assertEqual(await config.update(state=1), 1)
             rejected = await self.rpc(
-                "/mcp", token, "tools/call",
+                MCP_PATH, token, "tools/call",
                 {"name": "save_script", "arguments": {**save, "request_id": "rollback-default"}},
             )
             failure = rejected.json()["result"]["structuredContent"]
@@ -1295,7 +1890,7 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
         :return: 无
         """
         from mcp.shared.memory import create_connected_server_and_client_session
-        from applications.mcp.server import Grant, grant, make_server
+        from applications.mcp.gateway.server import Grant, grant, make_server
 
         await self.native.post("/yk/base/router/refresh")
         args = {
@@ -1410,7 +2005,7 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
                 :return: 成功数据
                 """
                 reply = await self.rpc(
-                    "/mcp", token, "tools/call", {"name": name, "arguments": args}
+                    MCP_PATH, token, "tools/call", {"name": name, "arguments": args}
                 )
                 outcome = reply.json()["result"]["structuredContent"]
                 self.assertTrue(outcome["ok"], outcome.get("error"))
@@ -1583,13 +2178,13 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
 
         :return: 无
         """
-        public = await self.client.get("/.well-known/oauth-protected-resource/mcp")
-        self.assertEqual(public.json()["resource"].rstrip("/"), self.origin + "/mcp")
+        public = await self.client.get("/.well-known/oauth-protected-resource" + MCP_PATH)
+        self.assertEqual(public.json()["resource"], self.origin + MCP_PATH)
         await self.setup_whitelist()
         token = await self.authorize("scripts.read scripts.write")
         self.assertNotEqual(token, self.platform_token)
         init = await self.rpc(
-            "/mcp",
+            MCP_PATH,
             token,
             "initialize",
             {
@@ -1599,13 +2194,13 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
             },
         )
         self.assertEqual(init.json()["result"]["serverInfo"]["name"], "ScriptRunner")
-        tools = (await self.rpc("/mcp", token, "tools/list", {})).json()["result"]["tools"]
+        tools = (await self.rpc(MCP_PATH, token, "tools/list", {})).json()["result"]["tools"]
         self.assertCountEqual([tool["name"] for tool in tools], [
             "get_script_context", "prepare_script", "verify_script_samples", "save_script",
             "inspect_script_report", "run_script", "create_execution_task", "set_task_schedule",
             "prepare_script_upload", "start_script_import", "get_script_import",
         ])
-        denied = await self.rpc("/mcp", token, "tools/call", {
+        denied = await self.rpc(MCP_PATH, token, "tools/call", {
             "name": "prepare_script_upload", "arguments": {"action": "open", "request_id": "denied"},
         })
         self.assertEqual(denied.json()["result"]["structuredContent"]["error"]["code"], "FORBIDDEN")
@@ -1617,7 +2212,7 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
                 ],
             }]}),
         ):
-            response = await self.rpc("/mcp", token, "tools/call", {"name": tool, "arguments": arguments})
+            response = await self.rpc(MCP_PATH, token, "tools/call", {"name": tool, "arguments": arguments})
             result = response.json()["result"]
             content = result["structuredContent"]
             self.assertEqual(json.loads(result["content"][0]["text"]), content)
@@ -1629,7 +2224,7 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("1. MCP订单（PASO order）", question["prompt"])
             self.assertEqual(question["choices"][0]["project_id"], self.project.id)
         capture = await self.native.post(
-            "/yk/autotest/mcp/capture/create", headers={"token": self.whitelist_token},
+            "/zsj/autotest/mcp/capture/create", headers={"token": self.whitelist_token},
             json={
                 "project_id": self.project.id,
                 "response": {"status": 201, "body": {"orderId": "O-42"}, "headers": {"Set-Cookie": "private"}},
@@ -1660,7 +2255,7 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
             :return: 结构化响应
             """
             resp = await self.rpc(
-                "/mcp", token, "tools/call", {"name": "prepare_script", "arguments": payload}
+                MCP_PATH, token, "tools/call", {"name": "prepare_script", "arguments": payload}
             )
             return resp.json()["result"]["structuredContent"]
 
@@ -1673,7 +2268,7 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
         sample = {"draft_id": first["data"]["draft_id"], "revision": first["data"]["revision"]}
         for purpose, allowed in [("diagnostic", True), ("baseline", False)]:
             check = await self.rpc(
-                "/mcp",
+                MCP_PATH,
                 reader,
                 "tools/call",
                 {
@@ -1687,7 +2282,7 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["error"]["code"], "FORBIDDEN")
         self.assertEqual((await prepare({**args, "mode": "collection"}))["error"]["code"], "REQUEST_KEY_REUSED")
         denied = await self.rpc(
-            "/mcp",
+            MCP_PATH,
             token,
             "tools/call",
             {"name": "run_script", "arguments": {"action": "preview", "target": {"case_id": 1}}},

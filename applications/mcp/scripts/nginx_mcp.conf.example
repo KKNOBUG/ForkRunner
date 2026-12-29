@@ -1,0 +1,24 @@
+# 放入现有内网 HTTP server 块，将 192.0.2.10 替换为服务器 B 的内网 IPv4。
+# Dify 的 Streamable HTTP 和 prepare_script_upload 都使用这个精确路径。
+location = /zsj/autotest/mcp/ {
+    proxy_pass http://192.0.2.10:8585;
+    proxy_http_version 1.1;
+    proxy_set_header Host $proxy_host;
+    proxy_set_header Connection "";
+    proxy_buffering off;
+    proxy_read_timeout 180s;
+    client_max_body_size 13m;
+}
+
+# 仅在需要代理浏览器上传页时启用。网关生成的上传链接仍指向网关自身。
+# location ^~ /zsj/autotest/mcp/upload/ {
+#     proxy_pass http://192.0.2.10:8585;
+#     proxy_set_header Host $proxy_host;
+#     client_max_body_size 13m;
+# }
+
+# 若还需要从内网直调平台的 14 条 REST 接口，同时启用上面的上传页规则，
+# 并确认 Nginx 能访问 B 的 FastAPI 端口。同机可改为 127.0.0.1:8518。
+# location ^~ /zsj/autotest/mcp/ {
+#     proxy_pass http://192.0.2.10:8518;
+# }

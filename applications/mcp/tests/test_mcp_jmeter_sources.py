@@ -2,9 +2,9 @@
 
 import unittest
 
-from applications.mcp.draft_rules import step_entries
-from applications.mcp.import_jmeter import convert_jmeter
-from applications.mcp.import_result import Conversion
+from applications.mcp.services.drafts.rules import step_entries
+from applications.mcp.services.imports.jmx_to_draft import convert_jmeter
+from applications.mcp.services.imports.result import Conversion
 from applications.mcp.tests.test_jmeter_import import http
 
 

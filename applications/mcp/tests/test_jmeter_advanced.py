@@ -2,23 +2,24 @@
 
 import base64
 import json
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase
 from xml.sax.saxutils import escape
 
 from lxml import etree
 from pydantic import ValidationError
 
-from applications.mcp.draft_compile import compile_step
-from applications.mcp.draft_schema import TcpExtract
+from applications.mcp.tests.mysql_fixture import setup_mysql
+from applications.mcp.services.drafts.compiler import compile_step
+from applications.mcp.schemas.step_schema import TcpExtract
 from applications.mcp.errors import ToolError
 from applications.mcp.http import _upload_call
-from applications.mcp.imports import MAX_ATTACHMENT, MAX_FILE, handle, receive_upload
+from applications.mcp.schemas.import_schema import MAX_ATTACHMENT, MAX_FILE
+from applications.mcp.services.imports.handler import handle
+from applications.mcp.services.imports.uploads import receive_upload
 from applications.autotest.schemas.autotest_step_schema import AutoTestStepTreeUpdateItem
-from applications.mcp.services.autotest_jmeter_groovy_jdbc import plan_query
-from applications.mcp.services.autotest_jmeter_jdbc import bind_select
-from applications.mcp.services.autotest_jmeter_regex import extract_regex, regex_rule
+from applications.mcp.services.jmeter.scripting.groovy_jdbc import plan_query
+from applications.mcp.services.jmeter.samplers.jdbc import bind_select
+from applications.mcp.services.jmeter.extractors.regex import extract_regex, regex_rule
 from applications.autotest.services.autotest_runtime.exchange.extract_pipeline import ExtractPipeline
 from applications.autotest.services.autotest_step_engine import StepExecutionContext
 from applications.mcp.tests.test_jmeter_jdbc import CONFIG, DatabaseContext, QUERY, SAMPLER, SOURCE
@@ -76,9 +77,8 @@ class AdvancedImportTests(IsolatedAsyncioTestCase):
 
         :return: 无
         """
-        folder = TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.ctx = DatabaseContext(Path(folder.name) / "state.db", 1)
+        await setup_mysql(self)
+        self.ctx = DatabaseContext(1)
         self.ctx.configs = [CONFIG]
         session = await handle("prepare_script_upload", dict(action="open", request_id="open", project_id=1), self.ctx)
         self.session = session["upload_session_id"]

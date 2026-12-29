@@ -7,17 +7,14 @@ from unittest.mock import AsyncMock, patch
 
 from tortoise import Tortoise
 
+from applications.mcp.tests.mysql_fixture import setup_mysql
 from applications.mcp.errors import ToolError
-from applications.mcp.operation_policy import inspect_tree
-from applications.mcp.operation_runtime import CaseOptions, execute_case, snapshot
-from applications.mcp.operation_task import (
-    DELEGATION,
-    delegated_batch,
-    enable_task,
-    stop_task,
-    task_config_hash,
-)
-from applications.mcp.operation_json import render_json
+from applications.mcp.services.operations.policy import inspect_tree
+from applications.mcp.schemas.execution_schema import CaseOptions
+from applications.mcp.services.operations.execution import execute_case, snapshot
+from applications.mcp.tasks.contract import DELEGATION
+from applications.mcp.services.operations.task import delegated_batch, enable_task, stop_task, task_config_hash
+from applications.mcp.runtime.json_body import render_json
 from applications.autotest.models.autotest_case_model import AutoTestCaseModel
 from applications.autotest.models.autotest_data_source_model import AutoTestDataSourceModel
 from applications.autotest.models.autotest_env_config_model import AutoTestEnvBindModel, AutoTestEnvConfigModel
@@ -27,7 +24,6 @@ from applications.autotest.models.autotest_report_model import AutoTestReportMod
 from applications.autotest.models.autotest_step_model import AutoTestStepModel
 from applications.autotest.models.autotest_task_model import AutoTestTaskModel
 from applications.autotest.schemas.autotest_step_schema import StepVariablesBase
-from configure import PROJECT_CONFIG
 from core.exceptions import ParameterException
 from enums import AutoTestReportType
 import httpx
@@ -39,7 +35,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         :return: 无
         """
-        await Tortoise.init(db_url="sqlite://:memory:", modules={"models": PROJECT_CONFIG.APPLICATIONS_MODELS})
+        await setup_mysql(self)
         await Tortoise.generate_schemas()
         self.user = SimpleNamespace(id=1, username="TESTER", is_superuser=True, token_version=1)
         self.app = await AutoTestProjectModel.create(project_name="订单", project_mark="orders")
@@ -79,13 +75,6 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             str(self.step.id): {"env_id": self.env.id, "config_type": "APP", "config_mode": "orders"}
         }
         self.options = CaseOptions(steps_execute_config=self.configs)
-
-    async def asyncTearDown(self) -> None:
-        """释放隔离数据库连接。
-
-        :return: 无
-        """
-        await Tortoise.close_connections()
 
     async def test_schedule_dispatch_arguments(self) -> None:
         """验证普通任务沿用原派发参数且仅委托任务携带触发时间。
@@ -285,10 +274,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         :return: 无
         """
-        import tempfile
-        from pathlib import Path
-        from applications.mcp.operation_chain import ChainOptions, execute_chain, prepare_chain
-        from applications.mcp.store import StateStore
+        from applications.mcp.schemas.execution_schema import ChainOptions
+        from applications.mcp.services.operations.chain import execute_chain, prepare_chain
+        from applications.mcp.storage.store import StateStore
 
         await AutoTestStepModel.filter(id=self.step.id).update(
             extract_variables=[{"name": "order_id", "source": "response json", "expr": "$.id"}]
@@ -345,11 +333,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 }
             ],
         }
-        with tempfile.TemporaryDirectory() as tmp:
-            store = StateStore(Path(tmp) / "state.sqlite", 1)
-            await store.put("chain", "chain", chain)
-            with patch("applications.mcp.operation_chain.user_store", return_value=store):
-                item = await prepare_chain(self.user, "chain", ChainOptions())
+        store = StateStore(1)
+        await store.put("chain", "chain", chain)
+        with patch("applications.mcp.services.operations.chain.user_store", return_value=store):
+            item = await prepare_chain(self.user, "chain", ChainOptions())
         messages = []
 
         async def send(method: str, url: str, **kwargs: object) -> httpx.Response:
@@ -372,7 +359,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([n["status"] for n in result["nodes"]], ["passed", "passed", "failed", "blocked"])
         self.assertEqual(len(result["reports"]), 3)
         self.assertEqual(await AutoTestReportModel.filter(batch_code="same_chain_run").count(), 3)
-        from applications.mcp.operation_native import ManagedTask, create_managed_task
+        from applications.mcp.schemas.task_schema import ManagedTask
+        from applications.mcp.views.task_view import create_managed_task
         from applications.user.models.user_model import User
         from celery_scheduler.tasks.task_autotest_case import _run_autotest_task_impl
         import json
@@ -387,45 +375,44 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             }
             for s in entries
         }
-        with tempfile.TemporaryDirectory() as tmp:
-            store = StateStore(Path(tmp) / "state.sqlite", actor.id)
-            await store.put("chain", "chain", chain)
-            with (
-                patch("applications.mcp.operation_chain.user_store", return_value=store),
-                patch("applications.mcp.operation_task.user_store", return_value=store),
-            ):
-                hand = await prepare_chain(actor, "chain", options)
-                native = {
-                    "task_name": "链任务",
-                    "task_project": self.app.id,
-                    "task_case_ids": [c["case_id"] for c in entries],
-                    "task_execute_mode": "串行执行",
-                    "cases_execute_config": configs,
-                    "task_schedule_expr": {"trigger_cycle": "daily", "trigger_times": ["09:00:00"]},
-                    "task_periodic_expr": "执行N次",
-                }
-                ret = await create_managed_task(
-                    ManagedTask(
-                        native=native,
-                        chain_id="chain",
-                        chain_options=options,
-                        target_hashes=[hand.preview["definition_hash"]],
-                    ),
-                    actor,
+        store = StateStore(actor.id)
+        await store.put("chain", "chain", chain)
+        with (
+            patch("applications.mcp.services.operations.chain.user_store", return_value=store),
+            patch("applications.mcp.services.operations.task.user_store", return_value=store),
+        ):
+            hand = await prepare_chain(actor, "chain", options)
+            native = {
+                "task_name": "链任务",
+                "task_project": self.app.id,
+                "task_case_ids": [c["case_id"] for c in entries],
+                "task_execute_mode": "串行执行",
+                "cases_execute_config": configs,
+                "task_schedule_expr": {"trigger_cycle": "daily", "trigger_times": ["09:00:00"]},
+                "task_periodic_expr": "执行N次",
+            }
+            ret = await create_managed_task(
+                ManagedTask(
+                    native=native,
+                    chain_id="chain",
+                    chain_options=options,
+                    target_hashes=[hand.preview["definition_hash"]],
+                ),
+                actor,
+            )
+            task = await AutoTestTaskModel.get(id=json.loads(ret.body)["data"]["task_id"])
+            await enable_task(
+                actor, task.id, task_config_hash(task), {"kind": "platform", "owner": actor.id}
+            )
+            messages.clear()
+            with patch("httpx.AsyncClient.request", AsyncMock(side_effect=send)):
+                fired = await _run_autotest_task_impl(
+                    task.id, AutoTestReportType.SCHEDULE_EXEC, scheduled_for="2030-01-01T09:00:00"
                 )
-                task = await AutoTestTaskModel.get(id=json.loads(ret.body)["data"]["task_id"])
-                await enable_task(
-                    actor, task.id, task_config_hash(task), {"kind": "platform", "owner": actor.id}
-                )
-                messages.clear()
-                with patch("httpx.AsyncClient.request", AsyncMock(side_effect=send)):
-                    fired = await _run_autotest_task_impl(
-                        task.id, AutoTestReportType.SCHEDULE_EXEC, scheduled_for="2030-01-01T09:00:00"
-                    )
-                receipt = await store.get("run", fired["batch_code"])
-                self.assertEqual(receipt["status"], "passed")
-                self.assertEqual(messages, [{"n": 42}, {"id": 17}])
-                self.assertEqual([n["script_key"] for n in receipt["nodes"]], ["a", "b"])
+            receipt = await store.get("run", fired["batch_code"])
+            self.assertEqual(receipt["status"], "passed")
+            self.assertEqual(messages, [{"n": 42}, {"id": 17}])
+            self.assertEqual([n["script_key"] for n in receipt["nodes"]], ["a", "b"])
 
     async def test_native_create_worker_fire_once_and_revoke(self) -> None:
         """在真实表中创建、启用、触发一次并拒绝重复和撤权后的触发。
@@ -433,17 +420,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         :return: 无
         """
         import json
-        from applications.mcp.operation_native import (
-            ManagedTask,
-            TaskReceipt,
-            create_managed_task,
-            created_task,
-        )
-        from applications.mcp.operation_task import MANAGED
-        from applications.mcp.store import StateStore
+        from applications.mcp.schemas.task_schema import ManagedTask, TaskReceipt
+        from applications.mcp.views.task_view import create_managed_task, created_task
+        from applications.mcp.tasks.contract import MANAGED
+        from applications.mcp.storage.store import StateStore
         from applications.user.models.user_model import User
-        from pathlib import Path
-        from tempfile import TemporaryDirectory
 
         actor = await User.create(
             username="SCHEDTEST", alias="tester", password="unusable", is_superuser=True, token_version=1
@@ -469,6 +450,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             },
             "target_hashes": [frozen.preview["definition_hash"]],
         }
+        stale = ManagedTask.model_validate({**spec, "target_hashes": ["0" * 64]})
+        rejected = await create_managed_task(stale, actor)
+        self.assertEqual(json.loads(rejected.body)["data"]["mcp_error"]["code"], "PLAN_STALE")
+        self.assertFalse(await AutoTestTaskModel.filter(task_project=self.app.id, task_name="创建任务").exists())
         response = await create_managed_task(ManagedTask.model_validate(spec), actor)
         data = json.loads(response.body)["data"]
         self.assertIn("task_id", data)
@@ -487,13 +472,12 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         )
         external.elapsed = timedelta(milliseconds=1)
         with (
-            TemporaryDirectory() as tmp,
             patch("httpx.AsyncClient.request", AsyncMock(return_value=external)) as transport,
         ):
-            store = StateStore(Path(tmp) / "state.sqlite", actor.id)
+            store = StateStore(actor.id)
             from celery_scheduler.tasks.task_autotest_case import _run_autotest_task_impl
 
-            with patch("applications.mcp.operation_task.user_store", return_value=store):
+            with patch("applications.mcp.services.operations.task.user_store", return_value=store):
                 result = await _run_autotest_task_impl(
                     task.id, AutoTestReportType.SCHEDULE_EXEC, scheduled_for="2030-01-01T09:00:00"
                 )
@@ -520,10 +504,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         :return: 无
         """
-        from tempfile import TemporaryDirectory
-        from pathlib import Path
-        from applications.mcp.operation_task import MANAGED
-        from applications.mcp.store import StateStore
+        from applications.mcp.tasks.contract import MANAGED
+        from applications.mcp.storage.store import StateStore
         from applications.user.models.user_model import User
         from celery_scheduler.tasks.task_autotest_case import _run_autotest_task_impl
 
@@ -557,24 +539,23 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         batch = "1700000000-0123456789ABCDEF0123456789ABCDEF"
         response = httpx.Response(200, json={}, request=httpx.Request("POST", "https://orders.example.test/orders"))
         response.elapsed = timedelta(milliseconds=1)
-        with TemporaryDirectory() as tmp:
-            store = StateStore(Path(tmp) / "state.sqlite", actor.id)
-            with (
-                patch("applications.mcp.operation_task.user_store", return_value=store),
-                patch("httpx.AsyncClient.request", AsyncMock(return_value=response)) as transport,
-            ):
-                result = await _run_autotest_task_impl(task.id, publish, batch_code=batch)
-                self.assertEqual(result["batch_code"], batch)
-                self.assertEqual(result["success_cases"], 1)
-                receipt = await store.get("run", batch)
-                report = await AutoTestReportModel.get(batch_code=batch, task_code=task.task_code)
-                self.assertEqual(receipt["report_codes"], [report.report_code])
-                self.assertEqual(receipt["status"], "passed")
-                await task.refresh_from_db()
-                self.assertIsNone(task.reserve_2[DELEGATION]["last_fire"])
-                scheduled = await _run_autotest_task_impl(task.id, scheduled_for="2030-01-01T09:00:00")
-                self.assertNotEqual(scheduled["batch_code"], batch)
-                self.assertEqual(transport.await_count, 2)
+        store = StateStore(actor.id)
+        with (
+            patch("applications.mcp.services.operations.task.user_store", return_value=store),
+            patch("httpx.AsyncClient.request", AsyncMock(return_value=response)) as transport,
+        ):
+            result = await _run_autotest_task_impl(task.id, publish, batch_code=batch)
+            self.assertEqual(result["batch_code"], batch)
+            self.assertEqual(result["success_cases"], 1)
+            receipt = await store.get("run", batch)
+            report = await AutoTestReportModel.get(batch_code=batch, task_code=task.task_code)
+            self.assertEqual(receipt["report_codes"], [report.report_code])
+            self.assertEqual(receipt["status"], "passed")
+            await task.refresh_from_db()
+            self.assertIsNone(task.reserve_2[DELEGATION]["last_fire"])
+            scheduled = await _run_autotest_task_impl(task.id, scheduled_for="2030-01-01T09:00:00")
+            self.assertNotEqual(scheduled["batch_code"], batch)
+            self.assertEqual(transport.await_count, 2)
         await stop_task(actor, task.id, task_config_hash(task))
         await task.refresh_from_db()
         with self.assertRaisesRegex(ToolError, "已停用"):
@@ -627,9 +608,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         :return: 无
         """
-        from applications.mcp.import_jmeter import convert_jmeter
-        from applications.mcp.import_result import Conversion
-        from applications.mcp.draft_compile import compile_step
+        from applications.mcp.services.imports.jmx_to_draft import convert_jmeter
+        from applications.mcp.services.imports.result import Conversion
+        from applications.mcp.services.drafts.compiler import compile_step
         from applications.autotest.schemas.autotest_step_schema import AutoTestStepTreeUpdateItem
         from applications.autotest.services.autotest_step_crud import AutoTestStepCrud
 
@@ -756,64 +737,98 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
 
 class PlanTests(unittest.IsolatedAsyncioTestCase):
+    async def test_execution_failure_receipts(self) -> None:
+        """验证提交冲突和平台离线时保留脱敏诊断且不会再次执行。
+
+        :return: 无
+        """
+        from applications.mcp.services.operations.handler import handle
+        from applications.mcp.storage.store import StateStore
+
+        await setup_mysql(self)
+        store = StateStore(1)
+        preview = {"definition_hash": "checked", "project_id": 3, "resolved_environments": []}
+        for code, status in (("PLAN_STALE", "blocked"), ("DEPENDENCY_UNAVAILABLE", "unknown")):
+            failure = ToolError(code, "执行失败, 模拟提交异常", {"step_id": 123, "password": "private_value"})
+            ctx = SimpleNamespace(store=store, api=AsyncMock(side_effect=[preview, failure]))
+            plan = await store.create("plan", {
+                "tool": "run_script", "revision": 1, "expires_at": datetime.now().timestamp() + 60,
+                "args": {"target": {"case_id": 123}}, "definition_hash": "checked",
+            })
+            args = {"action": "submit", "plan_id": plan}
+            receipt = await handle("run_script", args, ctx)
+            self.assertEqual(receipt["status"], status)
+            self.assertEqual(receipt["reason"], code)
+            self.assertEqual(receipt["message"], failure.message)
+            self.assertEqual(receipt["details"]["step_id"], 123)
+            self.assertNotIn("private_value", str(receipt))
+            self.assertTrue(receipt["next_action"])
+            self.assertEqual(await handle("run_script", args, ctx), receipt)
+            self.assertEqual(ctx.api.await_count, 2)
+            if status == "unknown":
+                run_id = receipt["run_id"]
+                ctx.check_project = AsyncMock()
+                ctx.api = AsyncMock(side_effect=[{}, [{"batch_code": run_id, "report_code": "one", "case_state": True}]])
+                verified = await handle("get_script_context", {"kind": "run", "run_id": run_id}, ctx)
+                self.assertEqual(verified["status"], "passed")
+                self.assertTrue({"reason", "message", "details", "next_action"}.isdisjoint(verified))
+
     async def test_execution_claim_once_and_retry_checks_current_permissions(self) -> None:
         """两个请求键同时提交同一计划时只允许一次执行，撤权后无法读取旧回执。
 
         :return: 无
         """
         import asyncio
-        import tempfile
-        from pathlib import Path
-        from applications.mcp.operations import handle
-        from applications.mcp.store import StateStore
+        from applications.mcp.services.operations.handler import handle
+        from applications.mcp.storage.store import StateStore
 
-        with tempfile.TemporaryDirectory() as tmp:
-            store = StateStore(Path(tmp) / "state.sqlite", 1)
-            calls = []
-            checked = []
-            preview = {
-                "case_id": 7,
-                "project_id": 3,
-                "definition_hash": "a" * 64,
-                "resolved_environments": [],
-                "counts": {"requests_max": 1},
-                "scene_names": [],
-            }
+        await setup_mysql(self)
+        store = StateStore(1)
+        calls = []
+        checked = []
+        preview = {
+            "case_id": 7,
+            "project_id": 3,
+            "definition_hash": "a" * 64,
+            "resolved_environments": [],
+            "counts": {"requests_max": 1},
+            "scene_names": [],
+        }
 
-            async def api(method: str, path: str, **kwargs: object) -> dict:
-                """模拟平台传输并记录实际派发动作。
+        async def api(method: str, path: str, **kwargs: object) -> dict:
+            """模拟平台传输并记录实际派发动作。
 
-                :param method: 请求方式
-                :param path: 平台路由
-                :param kwargs: 请求选项
-                :return: 平台回执
-                """
-                if path.endswith("/run_validate"):
-                    return preview
-                if path.endswith("/execute"):
-                    calls.append(kwargs["json"]["run_id"])
-                    await asyncio.sleep(0.01)
-                    return {"status": "passed", "reports": [{"report_code": "one"}]}
-                return {}
+            :param method: 请求方式
+            :param path: 平台路由
+            :param kwargs: 请求选项
+            :return: 平台回执
+            """
+            if path.endswith("/run_validate"):
+                return preview
+            if path.endswith("/execute"):
+                calls.append(kwargs["json"]["run_id"])
+                await asyncio.sleep(0.01)
+                return {"status": "passed", "reports": [{"report_code": "one"}]}
+            return {}
 
-            ctx = SimpleNamespace(
-                store=store,
-                api=api,
-                check_project=AsyncMock(),
-                require_route=AsyncMock(side_effect=lambda *args: checked.append(args)),
-                used_routes={("POST", "/yk/autotest/mcp_runtime/run_validate")},
-                used_projects={3},
-                used_objects=[],
-            )
-            plan = await handle("run_script", {"action": "preview", "target": {"case_id": 7}}, ctx)
-            args = {"action": "submit", "plan_id": plan["plan_id"]}
-            results = await asyncio.gather(
-                handle("run_script", args, ctx), handle("run_script", args, ctx), return_exceptions=True
-            )
-            self.assertEqual(len(calls), 1)
-            self.assertTrue(any(isinstance(r, dict) and r["status"] == "passed" for r in results))
-            self.assertEqual((await handle("run_script", args, ctx))["run_id"], calls[0])
-            ctx.require_route = AsyncMock(side_effect=ToolError("FORBIDDEN", "权限已撤销"))
-            with self.assertRaises(ToolError):
-                await handle("run_script", args, ctx)
-            self.assertTrue(checked)
+        ctx = SimpleNamespace(
+            store=store,
+            api=api,
+            check_project=AsyncMock(),
+            require_route=AsyncMock(side_effect=lambda *args: checked.append(args)),
+            used_routes={("POST", "/zsj/autotest/mcp/runtime/run_validate")},
+            used_projects={3},
+            used_objects=[],
+        )
+        plan = await handle("run_script", {"action": "preview", "target": {"case_id": 7}}, ctx)
+        args = {"action": "submit", "plan_id": plan["plan_id"]}
+        results = await asyncio.gather(
+            handle("run_script", args, ctx), handle("run_script", args, ctx), return_exceptions=True
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(any(isinstance(r, dict) and r["status"] == "passed" for r in results))
+        self.assertEqual((await handle("run_script", args, ctx))["run_id"], calls[0])
+        ctx.require_route = AsyncMock(side_effect=ToolError("FORBIDDEN", "权限已撤销"))
+        with self.assertRaises(ToolError):
+            await handle("run_script", args, ctx)
+        self.assertTrue(checked)

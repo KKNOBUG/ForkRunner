@@ -2,7 +2,9 @@
 
 ## 导入和使用
 
-在 MCP 上传原始 JMX 后调用 `start_script_import`，使用 `get_script_import` 翻页查看结果。原有工具不需要增加必填参数。保留停用组件是默认行为，传 `enabled_only=true` 可只转换启用组件。新建和复核须使用同一模式。普通工具不能写入任意 Python 源码。发布仍需通过原有草稿检查、账号权限与用户确认。
+首次操作请按[从上传到草稿](scriptrunner-mcp.md#从上传到草稿)建立会话，上传原始 JMX 和所需 CSV，再调用 `start_script_import`。使用 `get_script_import` 翻页查看结果。默认保留停用组件并跳过执行。新建草稿时传 `enabled_only=true` 可只转换启用组件，不能与合并目标 `target` 同用。新建和复核须使用同一模式。
+
+按下方清单核对组件、变量来源和[执行环境](scriptrunner-mcp.md#jmx-的执行环境)。普通工具不能写入任意 Python 源码。复核完成后按[检查草稿并保存](scriptrunner-mcp.md#检查草稿并保存)发布，导入和候选确认都不会自动执行脚本。
 
 - `JMX_PYTHON` 表示生成了原生 Python 步骤。前置位于等待和请求之前，后置位于请求之后，脚本断言最后执行。独立采样器保留在原来的控制器内。按原采样器和来源节点生成稳定标识。一个父级处理器可生成多个步骤。
 - `JMX_REGEX` 表示已为 HTTP 请求配置正则。支持正文、反转义正文及有序响应头中的简单单组表达式，取第一次匹配，模板为 `$0$` 或 `$1$`。未命中按原规则写入默认值或保留旧值。导入规则的表达式前缀为 `@jmeter.regex.v1:`，后接来源、正则、缺省值的 JSON 数组。前端会显示编码后的表达式，建议通过源文件修改后重新导入。
@@ -32,6 +34,8 @@
 
 ## 适用范围
 
+BeanShell 支持采样器、前置处理器、后置处理器和断言。采样器读取 `BeanShellSampler.query`，断言读取 `BeanShellAssertion.query`。前置和后置处理器读取 `script`。支持同名变量的空值补齐、固定文本替换、截取、按简单分隔符拆分有界数组。未知语句、外部脚本和不支持的依赖进入 `JMX_AI_REQUIRED` 复核，禁止截取部分语句后直接执行。MCP 导入清单按请求合并缺失变量提示，保留阻断状态。
+
 自动规则覆盖变量读写、简单条件、固定映射遍历、日期和随机串、UTF-8 URL 解码、JSON 编解码、固定数组核对及最多 100 行的计数循环。对项目中按路径填充 JSON 的长脚本，限定为已核对的两种辅助函数实现，按词元指纹和调用结构识别，采用固定模板重建。函数变化、动态代码、文件和网络调用、跨线程状态、变量批量删除、多子响应和复杂正则需要复核。生成步骤使用原生 Python 沙箱，不执行 Groovy、Java 或 BeanShell 原文。断言把 Failure 映射到变量池中的 pass 或 fail，不复刻日志与 FailureMessage 文本。
 
 原有 HTTP 状态码断言仍在 HTTP 步骤内执行。HTTP 失败或上游中断时，后置步骤能否运行取决于平台执行策略。离线校验不执行 Python，相关项标为 unverified。普通草稿每层最多 128 步，合计最多 256 步。受控 JMX 导入允许展开至合计 512 步，只有可追溯至导入基线的 Python 和数据库步骤可使用额外容量，其他步骤合计仍限 256 步，嵌套深度最多 16 层。JMX 主文件和 CSV 合计最多 8 MiB，每个 CSV 仍限 1 MiB。Python 会话合计最多 2 MiB，Python 主件最多 1 MiB。普通 MCP 请求仍限 4 MiB。前端主线不需要新增步骤类型。
@@ -45,7 +49,7 @@
 .venv/bin/python -B -m unittest applications.mcp.tests.test_jmeter_script applications.mcp.tests.test_jmeter_dynamic applications.mcp.tests.test_jmeter_advanced
 ```
 
-回环集成测试使用临时状态库、内存 SQLite 和本机临时端口，检查发布、回读、实际请求头、正则提取和断言。无法监听本机端口时该用例会跳过。
+回环集成测试使用由 `MCP_TEST_MYSQL_SOCKET` 指定的独立 MySQL 实例和本机临时端口，检查发布、回读、实际请求头、正则提取和断言。无法监听本机端口时该用例会跳过。
 
 ## 关联组件与变量来源
 

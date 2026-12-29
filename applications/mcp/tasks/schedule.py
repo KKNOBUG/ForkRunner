@@ -8,8 +8,7 @@ from applications.autotest.models.autotest_task_model import AutoTestTaskModel
 from applications.autotest.services.autotest_task_schedule import TaskSchedule
 from enums import AutoTestReportType
 
-DELEGATION = "mcp_schedule_v1"
-MANAGED = "mcp_task_v1"
+from .contract import DELEGATION, MANAGED
 
 
 def delegated_executor(
@@ -35,7 +34,7 @@ def delegated_executor(
         :param native: 仅供普通任务使用的原生批量执行参数
         :return: 批次执行汇总
         """
-        from ..operation_task import delegated_batch
+        from applications.mcp.services.operations.task import delegated_batch
 
         # 受托任务必须重新核对定义与权限，不采用普通任务传入的用例和变量。
         return await delegated_batch(task, report_type, actor, scheduled_for, request, batch_code=batch_code)

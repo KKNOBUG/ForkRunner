@@ -1,18 +1,17 @@
 """在隔离库检验MCP的JMeter环境发布及失败回滚。"""
 
 import asyncio
-from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase
 
 from tortoise import Tortoise
 from tortoise.transactions import in_transaction
 
+from applications.mcp.tests.mysql_fixture import setup_mysql
 from applications.autotest.dependencies import get_autotest_api_services
-from applications.mcp.draft_environment import CREATE_APP_CONFIG
+from applications.mcp.services.drafts.environment import CREATE_APP_CONFIG
 from applications.mcp.errors import ToolError
-from applications.mcp.jmeter_publication import apply_jmeter_environments, restore_jmeter_environments
+from applications.mcp.services.jmeter.environment.publication import apply_jmeter_environments, restore_jmeter_environments
 from applications.autotest.models.autotest_env_model import AutoTestEnvModel
-from configure import PROJECT_CONFIG
 from services import CTX_USERNAME, DataScope
 from applications.mcp.tests.test_mcp_drafts import Context
 
@@ -47,10 +46,9 @@ class JmeterPublicationTest(IsolatedAsyncioTestCase):
 
         :return: 无
         """
-        await Tortoise.init(db_url="sqlite://:memory:", modules={"models": PROJECT_CONFIG.APPLICATIONS_MODELS})
-        self.addAsyncCleanup(Tortoise.close_connections)
+        await setup_mysql(self)
         await Tortoise.generate_schemas()
-        self.ctx = Context(self.enterContext(TemporaryDirectory()))
+        self.ctx = Context()
         self.addCleanup(CTX_USERNAME.reset, CTX_USERNAME.set("IMPORTER"))
         self.services = await get_autotest_api_services()
         self.scope = DataScope.system()

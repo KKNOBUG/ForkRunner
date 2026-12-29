@@ -7,12 +7,13 @@ from unittest import IsolatedAsyncioTestCase
 from lxml import etree
 from pydantic import ValidationError
 
-from applications.mcp.draft_compile import check_step, compile_step, evaluate
-from applications.mcp.draft_flow import proposal_candidates
-from applications.mcp.draft_schema import Script
+from applications.mcp.services.drafts.validation import check_step, evaluate
+from applications.mcp.services.drafts.compiler import compile_step
+from applications.mcp.services.drafts.flow import proposal_candidates
+from applications.mcp.schemas.step_schema import Script
 from applications.mcp.errors import ToolError
 from applications.autotest.schemas.autotest_step_schema import AutoTestStepTreeUpdateItem
-from applications.mcp.services.autotest_jmeter_script import translate
+from applications.mcp.services.jmeter.scripting.script import translate
 from applications.autotest.services.autotest_runtime.exchange.pipeline import ExtractAssertPipeline
 from applications.autotest.services.autotest_step_engine import PythonStepExecutor, StepExecutionContext, StepVariablesBase
 from applications.mcp.tests.test_jmeter_import import http, preview
