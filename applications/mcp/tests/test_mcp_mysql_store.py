@@ -10,8 +10,8 @@ from unittest.mock import patch
 from tortoise import connections
 from tortoise.transactions import in_transaction
 
-from applications.mcp.mysql_store import gateway_database
-from applications.mcp.store import user_store
+from applications.mcp.storage.mysql_store import gateway_database
+from applications.mcp.storage.store import user_store
 from applications.mcp.tests.mysql_fixture import STATE_DDL
 from configure import PROJECT_CONFIG
 

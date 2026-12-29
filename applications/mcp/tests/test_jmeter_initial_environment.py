@@ -4,9 +4,9 @@ import unittest
 
 from applications.autotest.schemas.autotest_step_schema import StepVariablesBase
 from applications.autotest.services.autotest_step_engine import StepExecutionContext
-from applications.mcp.import_jmeter import convert_jmeter
-from applications.mcp.import_result import Conversion
-from applications.mcp.services.autotest_jmeter_import import import_jmeter_preview
+from applications.mcp.services.imports.jmx_to_draft import convert_jmeter
+from applications.mcp.services.imports.result import Conversion
+from applications.mcp.services.jmeter.parser import import_jmeter_preview
 
 
 _TCP = "priv.guiyang.jmeter.protocol.tcp.sampler.TCPSampler"

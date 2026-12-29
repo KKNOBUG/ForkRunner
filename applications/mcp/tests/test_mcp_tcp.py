@@ -7,12 +7,14 @@ from tortoise import Tortoise
 
 from applications.mcp.tests.mysql_fixture import setup_mysql
 from applications.autotest.dependencies import get_autotest_api_services
-from applications.mcp.draft_compile import check_step, compile_step
-from applications.mcp.draft_copy import copy_node
-from applications.mcp.draft_flow import verify_samples
-from applications.mcp.draft_publisher import publish
-from applications.mcp.draft_schema import Save, Step, Verify, dump
-from applications.mcp.drafts import handle
+from applications.mcp.services.drafts.validation import check_step
+from applications.mcp.services.drafts.compiler import compile_step
+from applications.mcp.services.drafts.copy import copy_node
+from applications.mcp.services.drafts.verification import verify_samples
+from applications.mcp.services.drafts.publisher import publish
+from applications.mcp.schemas.draft_schema import Save, Verify, dump
+from applications.mcp.schemas.step_schema import Step
+from applications.mcp.services.drafts.handler import handle
 from applications.mcp.errors import ToolError
 from applications.autotest.models.autotest_env_config_model import AutoTestEnvBindModel, AutoTestEnvConfigModel
 from applications.autotest.models.autotest_env_model import AutoTestEnvModel

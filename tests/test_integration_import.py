@@ -110,7 +110,7 @@ class TestIntegration(unittest.IsolatedAsyncioTestCase):
         return receipt
 
     async def test_import(self) -> None:
-        """验证脚本归属、引用、数据源和实际报文替换。
+        """验证接口和脚本归属、引用、数据源和实际报文替换。
 
         :return: 无返回值
         """
@@ -118,9 +118,9 @@ class TestIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((receipt["interface_count"], receipt["script_count"], receipt["positive_case_count"],
                           receipt["negative_case_count"]), (1, 2, 3, 1))
         public = await Case.get(case_type=AutoTestCaseType.PUBLIC_API)
-        self.assertEqual(public.owner_user, "SYNC")
+        self.assertEqual(public.owner_user, "CS1234")
         self.assertFalse(public.case_tags)
-        self.assertEqual(await Case.filter(created_user="SYNC").count(), 3)
+        self.assertEqual(await Case.filter(owner_user="CS1234", created_user="SYNC").count(), 3)
         self.assertEqual(await Step.filter(created_user="SYNC").count(), 3)
         self.assertEqual(await Source.filter(created_user="SYNC").count(), 2)
         step = await Step.get(case_id=public.id)
@@ -139,13 +139,16 @@ class TestIntegration(unittest.IsolatedAsyncioTestCase):
         data = await DatasetLoader.load_dataset_for_request_step(
             case_id=script.id, step_code=quote.step_code, dataset_name="场景", executing_quote_case_id=None,
         )
-        self.assertEqual(JsonDatagram.replace_json_datagram(body_map=data["body"], request_body=step.request_body)
-                         ["request_body"], {"code": "05", "num": 0})
+        # 替换会原地修改请求体，正反场景各自从原始报文开始。
+        positive = JsonDatagram.replace_json_datagram(body_map=data["body"], request_body=step.request_body.copy())
+        self.assertEqual(positive["request_body"], {"code": "05", "num": 0})
         negative = await Source.exclude(id=source.id).first()
-        self.assertEqual(JsonDatagram.replace_json_datagram(body_map=negative.dataset["场景"]["body"],
-                                                             request_body=step.request_body)["request_body"]["code"], "#不发送")
+        overrides = negative.dataset["场景"]["body"]
+        self.assertEqual(overrides, {"$.code": "#不发送"})
+        replaced = JsonDatagram.replace_json_datagram(body_map=overrides, request_body=step.request_body.copy())
+        self.assertEqual(replaced["request_body"], {"num": 1})
         sent = await self.execute_http("A0838Q001-反案例", "场景")
-        self.assertEqual(json.loads(sent.content), {"code": "#不发送", "num": 1})
+        self.assertEqual(json.loads(sent.content), {"num": 1})
         self.assertEqual(str(sent.url), "http://127.0.0.1:1234/query")
         default = await self.execute_http(script.case_name, "场景-1")
         self.assertEqual(json.loads(default.content), {"code": "04", "num": 1})
@@ -153,6 +156,31 @@ class TestIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(json.loads(null_value.content)["code"])
         self.assertIn("接口名称重复", (await self.submit(409))["message"])
         self.assertEqual(await Case.all().count(), 3)
+
+    async def test_search_imported_interfaces_by_owner(self) -> None:
+        """验证同一令牌为不同归属人导入同名接口后可按所属人筛选。
+
+        :return: 无返回值
+        """
+        await self.submit()
+        await User.create(username="CS5678", alias="另一归属人", password=secrets.token_hex())
+        self.payload["created_user"] = "CS5678"
+        await self.submit()
+        self.assertEqual(await Case.filter(created_user="SYNC").count(), 6)
+        response = await self.client.post(
+            "/yk/autotest/case/search", headers=self.headers,
+            json={"case_types": ["公共接口"], "owner_user": "CS5678", "case_project": self.project.id},
+        )
+        self.assertEqual(response.status_code, 200)
+        rows = response.json()["data"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["owner_user"], "CS5678")
+        self.assertEqual(rows[0]["created_user"], "SYNC")
+        self.assertEqual(rows[0]["case_name"], self.template["interface_name"])
+        scripts = await Case.filter(owner_user="CS5678", case_type=AutoTestCaseType.PRIVATE_SCRIPT).values_list(
+            "id", flat=True,
+        )
+        self.assertEqual(await Step.filter(case_id__in=scripts, quote_case_id=rows[0]["case_id"]).count(), 2)
 
     async def test_tcp(self) -> None:
         """验证XML路径、长度头与结束符。
@@ -273,7 +301,7 @@ class TestIntegration(unittest.IsolatedAsyncioTestCase):
         await self.submit(422)
         template.update(port=1234)
         await Case.create(case_name=template["interface_name"], case_project=self.project.id,
-                          owner_user="SYNC", case_type=AutoTestCaseType.PUBLIC_API)
+                          owner_user="CS1234", case_type=AutoTestCaseType.PUBLIC_API)
         self.assertIn("接口名称重复", (await self.submit(409))["message"])
         self.assertFalse(await Config.all().exists())
 
@@ -291,9 +319,12 @@ class TestIntegration(unittest.IsolatedAsyncioTestCase):
         )
         old_id = created.json()["data"]["case_id"]
         before = await Case.filter(id=old_id).values()
+        self.assertIn("接口名称重复", (await self.submit(409))["message"])
+        await User.create(username="CS5678", alias="另一归属人", password=secrets.token_hex())
+        self.payload["created_user"] = "CS5678"
         await self.submit()
         imported = await Case.get(case_project=self.project.id, case_type=AutoTestCaseType.PUBLIC_API,
-                                  case_name=name, owner_user="SYNC")
+                                  case_name=name, owner_user="CS5678")
         self.assertNotEqual(imported.id, old_id)
         self.assertEqual(await Case.filter(id=old_id).values(), before)
         self.assertEqual(await Step.filter(quote_case_id=imported.id).count(), 2)
@@ -301,14 +332,14 @@ class TestIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertIn("接口名称重复", (await self.submit(409))["message"])
 
     async def test_restore_only_matching_owner(self) -> None:
-        """恢复当前账号的软删接口时保留其他归属人的同名接口。
+        """恢复报文归属人的软删接口时保留令牌账号的同名接口。
 
         :return: 无返回值
         """
         key = dict(case_name=self.template["interface_name"], case_project=self.project.id,
                    case_type=AutoTestCaseType.PUBLIC_API)
-        deleted = await Case.create(**key, owner_user="SYNC", state=1)
-        other = await Case.create(**key, owner_user="OTHER")
+        deleted = await Case.create(**key, owner_user="CS1234", state=1)
+        other = await Case.create(**key, owner_user="SYNC")
         await self.submit()
         self.assertEqual((await Case.get(id=deleted.id)).state, 0)
         self.assertEqual(await Case.filter(**key, state=0).count(), 2)

@@ -1,7 +1,7 @@
 import unittest
 
-from applications.mcp.schemas.autotest_jmeter_import_schema import JmeterPreviewData
-from applications.mcp.services.autotest_jmeter_import import import_jmeter_preview
+from applications.mcp.schemas.jmeter_schema import JmeterPreviewData
+from applications.mcp.services.jmeter.parser import import_jmeter_preview
 from core.exceptions import ParameterException
 
 
@@ -115,8 +115,8 @@ class JmeterImportTest(unittest.TestCase):
 
         :return: 无
         """
-        from applications.mcp.import_jmeter import convert_jmeter
-        from applications.mcp.import_result import Conversion
+        from applications.mcp.services.imports.jmx_to_draft import convert_jmeter
+        from applications.mcp.services.imports.result import Conversion
 
         source = f"""<jmeterTestPlan><hashTree><TestPlan/><hashTree><ThreadGroup/><hashTree>
             <HTTPSamplerProxy enabled="false" testname="{'a' * 256}"/><hashTree/>{http("启用")}

@@ -9,16 +9,12 @@ from tortoise import Tortoise
 
 from applications.mcp.tests.mysql_fixture import setup_mysql
 from applications.mcp.errors import ToolError
-from applications.mcp.operation_policy import inspect_tree
-from applications.mcp.operation_runtime import CaseOptions, execute_case, snapshot
-from applications.mcp.operation_task import (
-    DELEGATION,
-    delegated_batch,
-    enable_task,
-    stop_task,
-    task_config_hash,
-)
-from applications.mcp.operation_json import render_json
+from applications.mcp.services.operations.policy import inspect_tree
+from applications.mcp.schemas.execution_schema import CaseOptions
+from applications.mcp.services.operations.execution import execute_case, snapshot
+from applications.mcp.tasks.contract import DELEGATION
+from applications.mcp.services.operations.task import delegated_batch, enable_task, stop_task, task_config_hash
+from applications.mcp.runtime.json_body import render_json
 from applications.autotest.models.autotest_case_model import AutoTestCaseModel
 from applications.autotest.models.autotest_data_source_model import AutoTestDataSourceModel
 from applications.autotest.models.autotest_env_config_model import AutoTestEnvBindModel, AutoTestEnvConfigModel
@@ -278,8 +274,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         :return: 无
         """
-        from applications.mcp.operation_chain import ChainOptions, execute_chain, prepare_chain
-        from applications.mcp.store import StateStore
+        from applications.mcp.schemas.execution_schema import ChainOptions
+        from applications.mcp.services.operations.chain import execute_chain, prepare_chain
+        from applications.mcp.storage.store import StateStore
 
         await AutoTestStepModel.filter(id=self.step.id).update(
             extract_variables=[{"name": "order_id", "source": "response json", "expr": "$.id"}]
@@ -338,7 +335,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         }
         store = StateStore(1)
         await store.put("chain", "chain", chain)
-        with patch("applications.mcp.operation_chain.user_store", return_value=store):
+        with patch("applications.mcp.services.operations.chain.user_store", return_value=store):
             item = await prepare_chain(self.user, "chain", ChainOptions())
         messages = []
 
@@ -362,7 +359,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([n["status"] for n in result["nodes"]], ["passed", "passed", "failed", "blocked"])
         self.assertEqual(len(result["reports"]), 3)
         self.assertEqual(await AutoTestReportModel.filter(batch_code="same_chain_run").count(), 3)
-        from applications.mcp.operation_native import ManagedTask, create_managed_task
+        from applications.mcp.schemas.task_schema import ManagedTask
+        from applications.mcp.views.task_view import create_managed_task
         from applications.user.models.user_model import User
         from celery_scheduler.tasks.task_autotest_case import _run_autotest_task_impl
         import json
@@ -380,8 +378,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         store = StateStore(actor.id)
         await store.put("chain", "chain", chain)
         with (
-            patch("applications.mcp.operation_chain.user_store", return_value=store),
-            patch("applications.mcp.operation_task.user_store", return_value=store),
+            patch("applications.mcp.services.operations.chain.user_store", return_value=store),
+            patch("applications.mcp.services.operations.task.user_store", return_value=store),
         ):
             hand = await prepare_chain(actor, "chain", options)
             native = {
@@ -422,14 +420,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         :return: 无
         """
         import json
-        from applications.mcp.operation_native import (
-            ManagedTask,
-            TaskReceipt,
-            create_managed_task,
-            created_task,
-        )
-        from applications.mcp.operation_task import MANAGED
-        from applications.mcp.store import StateStore
+        from applications.mcp.schemas.task_schema import ManagedTask, TaskReceipt
+        from applications.mcp.views.task_view import create_managed_task, created_task
+        from applications.mcp.tasks.contract import MANAGED
+        from applications.mcp.storage.store import StateStore
         from applications.user.models.user_model import User
 
         actor = await User.create(
@@ -456,6 +450,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             },
             "target_hashes": [frozen.preview["definition_hash"]],
         }
+        stale = ManagedTask.model_validate({**spec, "target_hashes": ["0" * 64]})
+        rejected = await create_managed_task(stale, actor)
+        self.assertEqual(json.loads(rejected.body)["data"]["mcp_error"]["code"], "PLAN_STALE")
+        self.assertFalse(await AutoTestTaskModel.filter(task_project=self.app.id, task_name="创建任务").exists())
         response = await create_managed_task(ManagedTask.model_validate(spec), actor)
         data = json.loads(response.body)["data"]
         self.assertIn("task_id", data)
@@ -479,7 +477,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             store = StateStore(actor.id)
             from celery_scheduler.tasks.task_autotest_case import _run_autotest_task_impl
 
-            with patch("applications.mcp.operation_task.user_store", return_value=store):
+            with patch("applications.mcp.services.operations.task.user_store", return_value=store):
                 result = await _run_autotest_task_impl(
                     task.id, AutoTestReportType.SCHEDULE_EXEC, scheduled_for="2030-01-01T09:00:00"
                 )
@@ -506,8 +504,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         :return: 无
         """
-        from applications.mcp.operation_task import MANAGED
-        from applications.mcp.store import StateStore
+        from applications.mcp.tasks.contract import MANAGED
+        from applications.mcp.storage.store import StateStore
         from applications.user.models.user_model import User
         from celery_scheduler.tasks.task_autotest_case import _run_autotest_task_impl
 
@@ -543,7 +541,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         response.elapsed = timedelta(milliseconds=1)
         store = StateStore(actor.id)
         with (
-            patch("applications.mcp.operation_task.user_store", return_value=store),
+            patch("applications.mcp.services.operations.task.user_store", return_value=store),
             patch("httpx.AsyncClient.request", AsyncMock(return_value=response)) as transport,
         ):
             result = await _run_autotest_task_impl(task.id, publish, batch_code=batch)
@@ -610,9 +608,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         :return: 无
         """
-        from applications.mcp.import_jmeter import convert_jmeter
-        from applications.mcp.import_result import Conversion
-        from applications.mcp.draft_compile import compile_step
+        from applications.mcp.services.imports.jmx_to_draft import convert_jmeter
+        from applications.mcp.services.imports.result import Conversion
+        from applications.mcp.services.drafts.compiler import compile_step
         from applications.autotest.schemas.autotest_step_schema import AutoTestStepTreeUpdateItem
         from applications.autotest.services.autotest_step_crud import AutoTestStepCrud
 
@@ -739,14 +737,50 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
 
 class PlanTests(unittest.IsolatedAsyncioTestCase):
+    async def test_execution_failure_receipts(self) -> None:
+        """验证提交冲突和平台离线时保留脱敏诊断且不会再次执行。
+
+        :return: 无
+        """
+        from applications.mcp.services.operations.handler import handle
+        from applications.mcp.storage.store import StateStore
+
+        await setup_mysql(self)
+        store = StateStore(1)
+        preview = {"definition_hash": "checked", "project_id": 3, "resolved_environments": []}
+        for code, status in (("PLAN_STALE", "blocked"), ("DEPENDENCY_UNAVAILABLE", "unknown")):
+            failure = ToolError(code, "执行失败, 模拟提交异常", {"step_id": 123, "password": "private_value"})
+            ctx = SimpleNamespace(store=store, api=AsyncMock(side_effect=[preview, failure]))
+            plan = await store.create("plan", {
+                "tool": "run_script", "revision": 1, "expires_at": datetime.now().timestamp() + 60,
+                "args": {"target": {"case_id": 123}}, "definition_hash": "checked",
+            })
+            args = {"action": "submit", "plan_id": plan}
+            receipt = await handle("run_script", args, ctx)
+            self.assertEqual(receipt["status"], status)
+            self.assertEqual(receipt["reason"], code)
+            self.assertEqual(receipt["message"], failure.message)
+            self.assertEqual(receipt["details"]["step_id"], 123)
+            self.assertNotIn("private_value", str(receipt))
+            self.assertTrue(receipt["next_action"])
+            self.assertEqual(await handle("run_script", args, ctx), receipt)
+            self.assertEqual(ctx.api.await_count, 2)
+            if status == "unknown":
+                run_id = receipt["run_id"]
+                ctx.check_project = AsyncMock()
+                ctx.api = AsyncMock(side_effect=[{}, [{"batch_code": run_id, "report_code": "one", "case_state": True}]])
+                verified = await handle("get_script_context", {"kind": "run", "run_id": run_id}, ctx)
+                self.assertEqual(verified["status"], "passed")
+                self.assertTrue({"reason", "message", "details", "next_action"}.isdisjoint(verified))
+
     async def test_execution_claim_once_and_retry_checks_current_permissions(self) -> None:
         """两个请求键同时提交同一计划时只允许一次执行，撤权后无法读取旧回执。
 
         :return: 无
         """
         import asyncio
-        from applications.mcp.operations import handle
-        from applications.mcp.store import StateStore
+        from applications.mcp.services.operations.handler import handle
+        from applications.mcp.storage.store import StateStore
 
         await setup_mysql(self)
         store = StateStore(1)
@@ -782,7 +816,7 @@ class PlanTests(unittest.IsolatedAsyncioTestCase):
             api=api,
             check_project=AsyncMock(),
             require_route=AsyncMock(side_effect=lambda *args: checked.append(args)),
-            used_routes={("POST", "/yk/autotest/mcp_runtime/run_validate")},
+            used_routes={("POST", "/zsj/autotest/mcp/runtime/run_validate")},
             used_projects={3},
             used_objects=[],
         )

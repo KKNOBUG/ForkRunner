@@ -5,12 +5,10 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from . import SOURCE_PREFIX, is_published_case
+from .jdbc_mapping import MAPPING_BODY, MAPPING_HEADER, read_mapping
 
-MAPPING_NAMESPACE = "@jmeter.jdbc."
-PREFIX = MAPPING_NAMESPACE + "v1:"
-MAPPING_HEADER = re.compile(re.escape(MAPPING_NAMESPACE) + r"v[0-9]+:")
-MAPPING_BODY = re.compile(r'\s*\[\s*"(?:mysql|oracle)"\s*,')
-VARIABLE = re.compile(r"jmxJdbc_n\d+_db_n\d+")
+DRAFT_QUERY = "MCP只读查询"
+VARIABLE = re.compile(r"jmxJdbc_n\d+_db_n\d+|mcpDb_[A-Za-z][A-Za-z0-9_]{0,63}")
 
 
 def _has_source(desc: str | None, variable: str, step_desc: str | None) -> bool:
@@ -21,7 +19,7 @@ def _has_source(desc: str | None, variable: str, step_desc: str | None) -> bool:
     :param step_desc: 步骤来源描述
     :return: 是否需要校验导入映射
     """
-    imported_step = (step_desc or "").startswith(SOURCE_PREFIX)
+    imported_step = step_desc == DRAFT_QUERY or (step_desc or "").startswith(SOURCE_PREFIX)
     imported_variable = bool(VARIABLE.fullmatch(variable or ""))
     # 映射被清空时仍需阻断导入操作，同一步中追加的普通操作继续按原平台处理。
     if imported_step and imported_variable:
@@ -62,7 +60,7 @@ def bind_query(
     :raises KeyError: 输入变量缺失
     :raises ValueError: 环境或查询映射无效
     """
-    from ..services.autotest_jmeter_jdbc import execute_query, prepare_query
+    from .jdbc_query import execute_query, prepare_query
 
     prepared = prepare_query(operation, config, context)
 
@@ -104,8 +102,6 @@ def collect_columns(operation: Any, step: Any, variable: str, columns: set[str],
     """
     desc = operation.get("desc") if isinstance(operation, dict) else operation.desc
     if _has_source(desc, variable, step.step_desc):
-        from ..services.autotest_jmeter_jdbc import read_mapping
-
         try:
             columns.update(read_mapping(desc or "")[2])
         except ValueError:

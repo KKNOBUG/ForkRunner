@@ -5,13 +5,14 @@ import unittest
 from pydantic import ValidationError
 
 from applications.mcp.tests.mysql_fixture import setup_mysql
-from applications.mcp.draft_compile import compile_step
-from applications.mcp.draft_schema import Step
+from applications.mcp.services.drafts.compiler import compile_step
+from applications.mcp.schemas.step_schema import Step
 from applications.mcp.errors import ToolError
-from applications.mcp.imports import handle, receive_upload
+from applications.mcp.services.imports.handler import handle
+from applications.mcp.services.imports.uploads import receive_upload
 from applications.autotest.schemas.autotest_step_schema import AutoTestStepTreeUpdateItem, StepExtractVariableItem
-from applications.mcp.services.autotest_jmeter_assist import candidate
-from applications.mcp.services.autotest_jmeter_regex import ResponseHeaders
+from applications.mcp.services.jmeter.scripting.assist import candidate
+from applications.mcp.services.jmeter.extractors.regex import ResponseHeaders
 from applications.autotest.services.autotest_runtime.exchange.extract_pipeline import ExtractPipeline
 from applications.autotest.services.autotest_step_engine import PythonStepExecutor, StepExecutionContext, StepVariablesBase
 from applications.mcp.tests.test_jmeter_import import http, preview
@@ -25,7 +26,7 @@ def script(kind: str, body: str) -> str:
     :param body: 原始内容
     :return: 组件和子树
     """
-    prop = "BeanShellAssertion.query" if kind == "BeanShellAssertion" else "script"
+    prop = kind + ".query" if kind in {"BeanShellAssertion", "BeanShellSampler"} else "script"
     return f'<{kind}><stringProp name="{prop}"><![CDATA[{body}]]></stringProp></{kind}><hashTree/>'
 
 
@@ -55,6 +56,54 @@ class ScriptTests(unittest.IsolatedAsyncioTestCase):
         :return: 无
         """
         await setup_mysql(self)
+
+    async def test_beanshell_chain(self) -> None:
+        """核对独立采样及前后处理器的顺序和变量传递。
+
+        :return: 无
+        """
+        sampler = script("BeanShellSampler", 'vars.put("input", "42");')
+        pre = script("BeanShellPreProcessor", 'String id = vars.get("input"); vars.put("ref", "REQ-" + id);')
+        post = script("BeanShellPostProcessor", 'vars.put("actual", vars.get("ref").toLowerCase());')
+        plan = preview(sampler + http("读取", "/orders", pre + post + ASSERT.replace("ok", "req-42")))
+        first, before, request, after, assertion = plan.scripts[0].steps
+        self.assertFalse(any(step.step_is_skipped for step in plan.scripts[0].steps))
+        ctx = StepExecutionContext(1, "test")
+        for step in (first, before, after, assertion):
+            result = await PythonStepExecutor(step, ctx).execute()
+            self.assertTrue(result.success, result.error)
+        self.assertIn("/orders", request.request_url)
+        self.assertEqual(ctx.clone_state()["session_variables"]["actual"], "req-42")
+        external = sampler.replace("</BeanShellSampler>", '<stringProp name="BeanShellSampler.filename">file.bsh</stringProp></BeanShellSampler>')
+        for source in (external, script("BeanShellSampler", 'vars.put("input","42"); customCall();')):
+            blocked = preview(source + http("读取"))
+            self.assertIn("JMX_AI_REQUIRED", {i.code for i in blocked.issues})
+            self.assertFalse(any(step.code for step in blocked.scripts[0].steps))
+
+    async def test_beanshell_default_and_split(self) -> None:
+        """核对缺省变量、分隔符及数组下标的转换结果。
+
+        :return: 无
+        """
+        from applications.mcp.tests.test_jmeter_sources import HEADER, convert
+
+        pre = script("BeanShellPreProcessor", 'String s = vars.get("row"); if(s==null||"".equals(s)){vars.put("row","id,ABC,");}')
+        post = script("BeanShellPostProcessor", 'String[] a = vars.get("row").split(","); vars.put("key", a[1].substring(1).replace("B","b"));')
+        plan = preview(http("读取", subtree=pre + HEADER.replace("发送方", "row") + post))
+        first, request, last = plan.scripts[0].steps
+        self.assertFalse(request.step_is_skipped)
+        ctx = StepExecutionContext(1, "test")
+        for step in (first, last):
+            result = await PythonStepExecutor(step, ctx).execute()
+            self.assertTrue(result.success, result.error)
+        self.assertEqual(ctx.get_variable("key"), "bC")
+        bad = post.replace('split(",")', 'split(".")')
+        self.assertIn("JMX_AI_REQUIRED", {i.code for i in preview(http("读取", subtree=bad)).issues})
+        source = HEADER.replace("发送方", "first")
+        source = source.replace("${first}", "${first}${second}")
+        missing = [i for i in convert(http("缺少来源", subtree=source)).issues if i["code"] == "VARIABLE_SOURCE_MISSING"]
+        self.assertEqual(len(missing), 1)
+        self.assertTrue(all(key in missing[0]["message"] for key in ("first", "second")))
 
     async def test_runtime(self) -> None:
         """验证前置写入和正则缺省值驱动后置及断言成败。
@@ -177,9 +226,9 @@ class ScriptTests(unittest.IsolatedAsyncioTestCase):
         from tortoise import Tortoise
         from services import CTX_USERNAME, DataScope
         from applications.autotest.dependencies import get_autotest_api_services
-        from applications.mcp.draft_publisher import publish
-        from applications.mcp.draft_schema import Save
-        from applications.mcp.drafts import handle as draft_handle
+        from applications.mcp.services.drafts.publisher import publish
+        from applications.mcp.schemas.draft_schema import Save
+        from applications.mcp.services.drafts.handler import handle as draft_handle
         from applications.autotest.models.autotest_env_model import AutoTestEnvModel
         from applications.autotest.models.autotest_env_config_model import AutoTestEnvBindModel, AutoTestEnvConfigModel
         from applications.autotest.services.autotest_step_engine import AutoTestStepExecutionEngine

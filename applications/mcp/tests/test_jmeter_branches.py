@@ -2,10 +2,10 @@
 
 import unittest
 
-from applications.mcp.draft_compile import check_step
-from applications.mcp.draft_walk import branch_state
-from applications.mcp.import_jmeter import convert_jmeter
-from applications.mcp.import_result import Conversion
+from applications.mcp.services.drafts.validation import check_step
+from applications.mcp.services.drafts.walk import branch_state
+from applications.mcp.services.imports.jmx_to_draft import convert_jmeter
+from applications.mcp.services.imports.result import Conversion
 from applications.autotest.schemas.autotest_step_schema import StepVariablesBase
 from applications.autotest.services.autotest_runtime.exchange.assert_pipeline import AssertPipeline
 from applications.autotest.services.autotest_step_engine import ConditionStepExecutor, LoopStepExecutor, StepExecutionContext

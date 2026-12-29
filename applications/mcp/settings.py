@@ -5,7 +5,7 @@ from pydantic_settings import BaseSettings
 
 # 平台接口和本机OAuth固定走回环地址，远程访问独立校验网关地址。
 LOOPBACK = "127.0.0.1"
-GATEWAY_PORT = 8520
+GATEWAY_PORT = 8585
 GATEWAY_ORIGIN = f"http://{LOOPBACK}:{GATEWAY_PORT}"
 
 

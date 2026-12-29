@@ -146,7 +146,7 @@ class IntegrationService:
         try:
             owner = await UserCrud().get_by_username(payload.created_user, state=0)
             if not owner:
-                raise NotFoundException(message=f"脚本归属人工号[{payload.created_user}]不存在或已停用")
+                raise NotFoundException(message=f"接口和脚本归属人工号[{payload.created_user}]不存在或已停用")
             project_id = await self.project_id(template.PASO)
             request = request_step(template)
             datasets = await build_datasets(template, request, payload.cases)
@@ -155,7 +155,7 @@ class IntegrationService:
                 public = await self.services.case_curd.create_import_case(
                     AutoTestCaseCreate(case_project=project_id, case_name=template.interface_name,
                                        case_type=AutoTestCaseType.PUBLIC_API),
-                    self.scope.username, self.scope,
+                    payload.created_user, self.scope,
                 )
                 mode = await self.config_mode(project_id, template)
                 tag_id = await self.tag_id(project_id, template)

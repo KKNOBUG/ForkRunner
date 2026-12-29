@@ -131,7 +131,7 @@ class IntegrationImport(BaseModel, extra="forbid"):
     """一次导入一个接口及其场景。"""
 
     created_user: Annotated[Name, StringConstraints(to_upper=True)] = Field(
-        max_length=16, description="脚本归属人工号，创建人由白名单令牌确定"
+        max_length=16, description="公共接口和脚本归属人工号，新建记录的创建人由白名单令牌确定"
     )
     interface: ImportInterface
     cases: list[ImportScene] = Field(min_length=1)

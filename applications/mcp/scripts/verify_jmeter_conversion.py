@@ -8,14 +8,14 @@ from pathlib import Path
 from lxml import etree
 from pydantic import ValidationError
 
-from applications.mcp.draft_rules import step_entries
+from applications.mcp.services.drafts.rules import step_entries
 from applications.mcp.errors import ToolError
-from applications.mcp.import_jmeter import convert_jmeter
-from applications.mcp.import_merge import source_record
-from applications.mcp.import_result import Conversion
-from applications.mcp.imports import MAX_FILE
-from applications.mcp.services.autotest_jmeter_regex import regex_rule
-from applications.mcp.services.autotest_jmeter_script import translate
+from applications.mcp.services.imports.jmx_to_draft import convert_jmeter
+from applications.mcp.services.imports.merge import source_record
+from applications.mcp.services.imports.result import Conversion
+from applications.mcp.schemas.import_schema import MAX_FILE
+from applications.mcp.services.jmeter.extractors.regex import regex_rule
+from applications.mcp.services.jmeter.scripting.script import translate
 from core.exceptions import ParameterException
 
 
@@ -33,6 +33,7 @@ def inventory(tree: etree._Element, counts: Counter) -> None:
         if kind in {"JDBCSampler", "JDBCPreProcessor", "JDBCPostProcessor"}:
             counts[kind] += 1
         if kind in {"JSR223Sampler", "JSR223PreProcessor", "JSR223PostProcessor", "JSR223Assertion",
+                    "BeanShellSampler", "BeanShellPreProcessor", "BeanShellPostProcessor",
                     "BeanShellAssertion", "RegexExtractor"}:
             if kind == "RegexExtractor":
                 try:

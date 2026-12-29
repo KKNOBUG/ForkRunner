@@ -4,13 +4,15 @@ import unittest
 
 from pydantic import ValidationError
 
-from applications.mcp.draft_compile import check_step, compile_step
-from applications.mcp.draft_schema import Variable
-from applications.mcp.import_jmeter import convert_jmeter
-from applications.mcp.import_merge import source_record
-from applications.mcp.import_result import Conversion
+from applications.mcp.services.drafts.validation import check_step
+from applications.mcp.services.drafts.compiler import compile_step
+from applications.mcp.schemas.step_schema import Variable
+from applications.mcp.services.imports.jmx_to_draft import convert_jmeter
+from applications.mcp.services.imports.merge import source_record
+from applications.mcp.services.imports.result import Conversion
 from applications.autotest.schemas.autotest_step_schema import AutoTestStepTreeUpdateItem
-from applications.mcp.services.autotest_jmeter_sources import CLEANUP_CODE, KEEP_LIST
+from applications.mcp.runtime.execution import CLEANUP_CODE
+from applications.mcp.services.jmeter.sources import KEEP_LIST
 from applications.autotest.services.autotest_runtime.exchange.pipeline import ExtractAssertPipeline
 from applications.autotest.services.autotest_step_engine import PythonStepExecutor, StepExecutionContext, StepVariablesBase
 from applications.mcp.tests.test_jmeter_import import http, preview

@@ -3,7 +3,7 @@
 from celery import Task
 from celery_scheduler.celery_worker import celery
 from common import AsyncEventLoopContextIOPool
-from applications.mcp.import_jobs import TASK_NAME, execute_job
+from applications.mcp.services.imports.jobs import TASK_NAME, execute_job
 
 
 @celery.task(

@@ -6,12 +6,14 @@ from tortoise import Tortoise
 
 from applications.mcp.tests.mysql_fixture import setup_mysql
 from applications.autotest.dependencies import get_autotest_api_services
-from applications.mcp.draft_compile import compile_draft
-from applications.mcp.draft_publisher import publish
-from applications.mcp.draft_schema import Http, Save
-from applications.mcp.drafts import get_draft, handle
+from applications.mcp.services.drafts.compiler import compile_draft
+from applications.mcp.services.drafts.publisher import publish
+from applications.mcp.schemas.step_schema import Http
+from applications.mcp.schemas.draft_schema import Save
+from applications.mcp.services.drafts.state import get_draft
+from applications.mcp.services.drafts.handler import handle
 from applications.mcp.errors import ToolError
-from applications.mcp.store import StateStore
+from applications.mcp.storage.store import StateStore
 from services import CTX_USERNAME
 from services.data_scope import DataScope
 
@@ -42,7 +44,7 @@ class Context:
         :param path: 原生路由
         :return: 无
         """
-        assert path.startswith("/yk/autotest/")
+        assert path.startswith(("/yk/autotest/", "/zsj/autotest/mcp/"))
 
     async def api(self, method: str, path: str, **kwargs: dict) -> dict | list:
         """为离线测试提供已有环境并拒绝其他请求。
@@ -122,8 +124,9 @@ class DraftTests(IsolatedAsyncioTestCase):
         :return: 无
         """
         from pydantic import ValidationError
-        from applications.mcp.draft_rules import check_rule
-        from applications.mcp.draft_schema import Extract, dump
+        from applications.mcp.services.drafts.rules import check_rule
+        from applications.mcp.schemas.step_schema import Extract
+        from applications.mcp.schemas.draft_schema import dump
 
         for params in ({}, {"expr": " "}, {"scope": "invalid", "expr": "$"}):
             with self.subTest(params=params), self.assertRaises(ValidationError):
@@ -328,6 +331,7 @@ class DraftTests(IsolatedAsyncioTestCase):
             )
 
         command = await review(["one", "two"])
+        before = await get_draft(self.ctx, command.draft_id)
         result = await publish(self.ctx, command, services, scope)
         self.assertEqual(len(result["cases"]), 2)
         self.assertEqual(await services.case_curd.model.all().count(), 2)
@@ -335,6 +339,11 @@ class DraftTests(IsolatedAsyncioTestCase):
         self.assertEqual(await publish(self.ctx, command, services, scope), result)
         chain = await self.ctx.store.get("chain", result["chain_id"])
         self.assertEqual(chain["cases"][0]["step_map"][0]["step_key"], "one_wait")
+        # 模拟早期发布已写入步骤但没有本地索引和主脚本回执的情况。
+        await self.ctx.store.put("draft", command.draft_id, before)
+        await services.case_curd.model.filter(case_name="one").update(reserve_2=None)
+        restored = await publish(self.ctx, command, services, scope)
+        self.assertEqual(restored, result)
         await services.case_curd.model.filter(case_name="two").update(state=1)
         with self.assertRaises(ToolError) as error:
             await publish(self.ctx, await review(["three", "two"]), services, scope)
@@ -452,12 +461,12 @@ class DraftTests(IsolatedAsyncioTestCase):
 
         :return: 无
         """
-        from applications.mcp.operation_json import render_json
+        from applications.mcp.runtime.json_body import render_json
         from applications.autotest.schemas.autotest_step_schema import StepVariablesBase
         from applications.autotest.services.autotest_runtime.placeholders.resolver import PlaceholderResolver
-        from applications.mcp.draft_generated import fixture_value
-        from applications.mcp.draft_schema import GeneratorFixtures
-        from applications.mcp.draft_rules import safe_template
+        from applications.mcp.services.drafts.generated import fixture_value
+        from applications.mcp.schemas.draft_schema import GeneratorFixtures
+        from applications.mcp.services.drafts.rules import safe_template
 
         entry = http("item", {"asNumber": 0, "asText": "42", "price": 0})
         item = script("order", [entry])
@@ -590,6 +599,42 @@ class DraftTests(IsolatedAsyncioTestCase):
             [(c["step_key"], c["iteration_path"]) for c in verified["checks"]], [("one", [1]), ("one", [2])]
         )
 
+    def test_extraction_state_per_iteration_and_scene(self) -> None:
+        """验证缺少样例时不沿用上一轮或另一场景的提取值。
+
+        :return: 无
+        """
+        from applications.mcp.schemas.draft_schema import Verify
+        from applications.mcp.services.drafts.state import baseline_results
+        from applications.mcp.services.drafts.verification import verify_samples
+
+        extract = {**http("first", {}), "extracts": [{"name": "status", "source": "response_json", "expr": "$.status"}]}
+        check = {**http("second", {}), "assertions": [
+            {"assertion_key": "ok", "source": "response_status", "expr": "$", "op": "等于", "expected": 200},
+        ]}
+        branch = {"kind": "if", "name": "choose", "step_key": "choose", "branches": [{
+            "branch_key": "primary", "type": "if", "steps": [check], "condition": {
+                "condition_expr": "${status}", "condition_compare": "等于", "condition_value": "yes",
+            },
+        }]}
+        loop = {"kind": "loop", "name": "repeat", "step_key": "repeat", "loop": {"mode": "count", "count": 2},
+                "children": [extract, branch]}
+        draft = {"scripts": [script("loop", [loop])], "observations": [], "inputs": [], "bindings": []}
+        result = verify_samples(draft, Verify(draft_id="check", revision=1, samples=[
+            {"scene_key": "a", "step_key": "first", "iteration_path": [1], "response": {"body": {"status": "yes"}}},
+            {"scene_key": "a", "step_key": "second", "iteration_path": [1], "response": {"status": 200}},
+            {"scene_key": "a", "step_key": "second", "iteration_path": [2], "response": {"status": 500}},
+            {"scene_key": "b", "step_key": "first", "iteration_path": [1], "response": {"body": {"status": "no"}}},
+            {"scene_key": "b", "step_key": "second", "iteration_path": [1], "response": {"status": 500}},
+            {"scene_key": "b", "step_key": "first", "iteration_path": [2], "response": {"body": {"status": "yes"}}},
+            {"scene_key": "b", "step_key": "second", "iteration_path": [2], "response": {"status": 500}},
+        ]))
+        self.assertEqual([(c["scene_key"], c["iteration_path"], c["status"]) for c in result["checks"]
+                          if c["kind"] == "assertion"], [
+            ("a", [1], "passed"), ("a", [2], "unverified"), ("b", [2], "failed"),
+        ])
+        self.assertEqual(baseline_results(result)["a"]["unresolved_steps"], ["second"])
+
     async def test_scenario_override_validation(self) -> None:
         """验证可实现的链场景与不兼容字段的发布门槛。
 
@@ -664,6 +709,92 @@ class DraftTests(IsolatedAsyncioTestCase):
         self.assertEqual(updated["state"], "needs_input")
         self.assertIn("SCENARIO_OVERRIDE_CONFLICT", [i["code"] for i in updated["issues"]])
 
+    async def test_special_values_preview_and_matrix(self) -> None:
+        """验证离线场景和原生矩阵对特殊值及数组删除的处理一致。
+
+        :return: 无
+        """
+        from applications.autotest.services.autotest_runtime.datagram.json_replace import JsonDatagram
+        from applications.mcp.services.drafts.matrix import compile_matrices
+
+        step = http("send", {"items": [0, 1, 2, 3], "empty": "x", "value": 1, "space": "x", "literal": "#不发送"})
+        step["assertions"] = [
+            {"assertion_key": "note", "source": "response_json", "expr": "$.note", "op": "等于", "expected": "ok"}
+        ]
+        values = [("/items/0", "#不发送"), ("/items/2", "#不发送"), ("/items/3", "#NULL"),
+                  ("/empty", ""), ("/value", None), ("/space", " ")]
+        target = {"script_key": "a", "step_key": "send"}
+        scenes = [
+            {"scene_key": key, "name": key,
+             "overrides": [{"to": {**target, "part": "body", "path": path}, "value": value} for path, value in values],
+             "expectations": [{**target, "assertion_key": "note", "expected": marker}]}
+            for key, marker in (("empty", "#空字符串"), ("null", "#null"), ("blank", "#单个空格"))
+        ]
+        created = await handle("prepare_script", {
+            "request_id": "special", "project_id": 1, "scripts": [script("a", [step])], "scenarios": scenes,
+        }, self.ctx)
+        self.assertEqual(created["state"], "ready_for_review", created["issues"])
+        verified = await handle("verify_script_samples", {
+            "draft_id": created["draft_id"], "revision": 1,
+            "samples": [{"step_key": "send", "scene_key": key, "response": {"body": {"note": value}}}
+                        for key, value in (("empty", ""), ("null", None), ("blank", " "))],
+        }, self.ctx)
+        self.assertEqual(verified["counts"], {"passed": 3, "failed": 0, "unverified": 0})
+        expected = {"items": [1, None], "empty": "", "value": None, "space": " ", "literal": "#不发送"}
+        for row in verified["rendered_requests"]:
+            self.assertEqual(row["request"]["body"], expected)
+        matrices, problems = compile_matrices(await get_draft(self.ctx, created["draft_id"]))
+        self.assertFalse(problems)
+        cells = matrices["send"]["dataset"]["empty"]["body"]
+        self.assertEqual([cells["$.empty"], cells["$.value"], cells["$.space"]], ["#空字符串", "#NULL", "#单个空格"])
+        actual = JsonDatagram.replace_json_datagram(head_map={}, body_map=cells, request_body=step["request"]["body"])
+        self.assertEqual(actual["request_body"], expected)
+
+    async def test_shared_array_columns_after_editor_save(self) -> None:
+        """验证编辑器重读不同场景共享的数组下标时先改值再按原下标删除。
+
+        :return: 无
+        """
+        from applications.autotest.services.autotest_data_source_parser import DataSourceMatrixParser
+        from applications.autotest.services.autotest_runtime.datagram.json_replace import JsonDatagram
+        from applications.mcp.services.drafts.matrix import compile_matrices
+
+        step = http("send", {"items": [0, 1, 2, 3]})
+        target = {"script_key": "a", "step_key": "send", "part": "body"}
+        scenes = [
+            {"scene_key": name, "overrides": [
+                {"to": {**target, "path": f"/items/{index}"}, "value": value} for index, value in values
+            ]}
+            for name, values in (("first", [(0, 7)]), ("second", [(0, "#不发送"), (2, "#不发送"), (3, "#NULL")]))
+        ]
+        matrices, problems = compile_matrices({"mode": "single", "scripts": [script("a", [step])], "scenarios": scenes})
+        self.assertFalse(problems)
+        data, _, _, _ = await DataSourceMatrixParser.parse_dataframe_matrix_async(matrices["send"]["dataframe"], axis=0)
+        for name, expected in (("first", [7, 1, 2, 3]), ("second", [1, None])):
+            result = JsonDatagram.replace_json_datagram(
+                head_map={}, body_map=data[name]["body"], request_body={"items": [0, 1, 2, 3]},
+            )
+            self.assertEqual(result["request_body"]["items"], expected)
+
+    def test_special_header_safety_and_query_collision(self) -> None:
+        """验证特殊值仍受目标请求头和同名字段限制。
+
+        :return: 无
+        """
+        from applications.mcp.services.drafts.matrix import prepare_cell
+        from applications.mcp.services.drafts.scenarios import safe_override
+
+        for marker in ("#单个空格", "#NULL", "#不发送", "#空字符串"):
+            self.assertTrue(safe_override({"part": "header", "path": "X-Note"}, marker))
+            for name in ("Host", "Forwarded", "X-Forwarded-For", "Content-Length", "Transfer-Encoding"):
+                self.assertFalse(safe_override({"part": "header", "path": name}, marker))
+        for value in ("#不发送\r\n", "中文", "abc\x7f", "${v}"):
+            self.assertFalse(safe_override({"part": "header", "path": "X-Note"}, value))
+        step = http("send", {"code": "keep"})
+        step["request"]["query"] = {"code": "keep"}
+        with self.assertRaises(ValueError):
+            prepare_cell(step, {"to": {"part": "body", "path": "/code"}, "value": "#不发送"})
+
     async def test_frozen_scenarios_emit_different_messages_and_assertions(self) -> None:
         """执行两组场景并核对最终请求、原生响应断言及冻结树隔离。
 
@@ -673,7 +804,8 @@ class DraftTests(IsolatedAsyncioTestCase):
         from datetime import timedelta
         from unittest.mock import patch
         from types import SimpleNamespace
-        from applications.mcp.operation_chain import prepare_chain, execute_chain, ChainOptions
+        from applications.mcp.schemas.execution_schema import ChainOptions
+        from applications.mcp.services.operations.chain import prepare_chain, execute_chain
         from applications.autotest.models.autotest_env_config_model import (
             AutoTestEnvBindModel,
             AutoTestEnvConfigModel,
@@ -707,10 +839,13 @@ class DraftTests(IsolatedAsyncioTestCase):
             project_id=seed.id,
             env_type="APP",
         )
-        one = http("send", {"sku": "default"})
-        one["request"].update(headers={"X-Channel": "default"}, query={"channel": "default"})
+        original_body = {"sku": "default", "count": 1, "note": "default", "space": "a", "optional": True}
+        one = http("send", original_body.copy())
+        one["request"].update(headers={"X-Channel": "default", "X-Optional": "keep", "X-Empty": "v"},
+                              query={"channel": "default", "omit": "keep", "empty": "v", "blank": "v"})
         one["assertions"] = [
-            {"assertion_key": "ok", "source": "response_status", "expr": "$", "op": "等于", "expected": 200}
+            {"assertion_key": "ok", "source": "response_status", "expr": "$", "op": "等于", "expected": 200},
+            {"assertion_key": "note", "source": "response_json", "expr": "$.note", "op": "等于", "expected": "default"},
         ]
         two = http("second", {"verify": True})
         for step in (one, two):
@@ -721,13 +856,25 @@ class DraftTests(IsolatedAsyncioTestCase):
                 {"to": {"script_key": "a", "step_key": "send", "part": part, "path": path}, "value": label}
                 for part, path in (("body", "/sku"), ("header", "x-channel"), ("query", "channel"))
             ]
+            targets.extend(
+                {"to": {"script_key": "a", "step_key": "send", "part": part, "path": path}, "value": value}
+                for part, path, value in (
+                    ("body", "/count", "#null"), ("body", "/note", "#空字符串"),
+                    ("body", "/space", "#单个空格"), ("body", "/optional", "#不发送"),
+                    ("header", "x-optional", "#不发送"), ("header", "X-Empty", "#空字符串"),
+                    ("query", "omit", "#不发送"), ("query", "blank", "#单个空格"), ("query", "empty", "#NULL"),
+                )
+                if label == "ok" or value != "#不发送"
+            )
             scenes.append(
                 {
                     "scene_key": label,
                     "name": label,
                     "overrides": targets,
                     "expectations": [
-                        {"script_key": "a", "step_key": "send", "assertion_key": "ok", "expected": status}
+                        {"script_key": "a", "step_key": "send", "assertion_key": "ok", "expected": status},
+                        {"script_key": "a", "step_key": "send", "assertion_key": "note",
+                         "expected": "#NULL" if label == "ok" else "#单个空格"},
                     ],
                 }
             )
@@ -756,7 +903,7 @@ class DraftTests(IsolatedAsyncioTestCase):
             self.ctx, confirm, services, DataScope("MCPTEST", None, None, None, is_system=True)
         )
         user = SimpleNamespace(id=self.ctx.user_id, username="MCPTEST", is_superuser=True, token_version=1)
-        with patch("applications.mcp.operation_chain.user_store", return_value=self.ctx.store):
+        with patch("applications.mcp.services.operations.chain.user_store", return_value=self.ctx.store):
             definition = await prepare_chain(user, receipt["chain_id"], ChainOptions())
         requests = []
 
@@ -771,7 +918,8 @@ class DraftTests(IsolatedAsyncioTestCase):
             """
             requests.append(kwargs)
             status = {"ok": 201, "invalid": 409}.get(kwargs["json"].get("sku"), 200)
-            response = httpx.Response(status, json={"status": status}, request=httpx.Request(method, url))
+            note = {201: None, 409: " "}.get(status, "default")
+            response = httpx.Response(status, json={"status": status, "note": note}, request=httpx.Request(method, url))
             response.elapsed = timedelta(milliseconds=1)
             return response
 
@@ -779,17 +927,24 @@ class DraftTests(IsolatedAsyncioTestCase):
             result = await execute_chain(definition, AutoTestReportType.ASYNC_EXEC, "scenario_test")
         self.assertEqual(result["status"], "passed")
         self.assertEqual(len(result["reports"]), 4)
-        first, second = requests[::2]
+        chain_requests = requests[::2]
+        first, second = chain_requests
         for row, label in ((first, "ok"), (second, "invalid")):
-            self.assertEqual(row["json"]["sku"], label)
-            self.assertEqual(row["params"]["channel"], label)
+            keep = label == "invalid"
+            self.assertEqual(row["json"], {"sku": label, "count": None, "note": "", "space": " ",
+                                           **({"optional": True} if keep else {})})
+            self.assertEqual(row["params"], {"channel": label, "empty": "", "blank": " ",
+                                             **({"omit": "keep"} if keep else {})})
             self.assertEqual(row["headers"]["X-Channel"], label)
+            self.assertEqual(row["headers"]["X-Empty"], "")
+            self.assertEqual(row["headers"].get("X-Optional"), "keep" if keep else None)
         saved = await services.step_curd.model.filter(id=receipt["cases"][0]["step_map"][0]["step_id"]).first()
-        self.assertEqual(saved.request_body, {"sku": "default"})
+        self.assertEqual(saved.request_body, original_body)
         self.assertEqual(saved.assert_validators[0]["except_value"], 200)
 
         # 相同场景编为单脚本原生数据源，验证原生页面/任务所消费的数据形态。
-        from applications.mcp.operation_runtime import CaseOptions, execute_case, snapshot
+        from applications.mcp.schemas.execution_schema import CaseOptions
+        from applications.mcp.services.operations.execution import execute_case, snapshot
         from applications.autotest.services.autotest_data_source_parser import DataSourceMatrixParser
 
         native_spec = script("a", [one])
@@ -839,13 +994,15 @@ class DraftTests(IsolatedAsyncioTestCase):
         node = await services.step_curd.model.get(id=matrix.step_id)
         self.assertEqual(node.data_source_id, matrix.id)
         self.assertEqual(matrix.dataset["ok"]["assert_body"]["@mcp.expected.ok"], "201")
+        self.assertEqual(matrix.dataset["ok"]["body"]["$.count"], "#NULL")
+        self.assertEqual(matrix.dataset["ok"]["head"]["$.x-optional"], "#不发送")
         options = CaseOptions(
             steps_execute_config={
                 str(node.id): {"env_id": bind.id, "config_mode": "orders", "config_type": "APP"}
             },
             selected_dataset_names=["ok", "invalid"],
         )
-        with patch("applications.mcp.operation_runtime.user_store", return_value=self.ctx.store):
+        with patch("applications.mcp.services.operations.execution.user_store", return_value=self.ctx.store):
             with_data = await snapshot(user, case_id, options)
             no_data = await snapshot(user, case_id, options.model_copy(update={"selected_dataset_names": []}))
         requests.clear()
@@ -853,4 +1010,9 @@ class DraftTests(IsolatedAsyncioTestCase):
             reports = await execute_case(with_data, AutoTestReportType.ASYNC_EXEC, "single_data")
             default = await execute_case(no_data, AutoTestReportType.ASYNC_EXEC, "single_default")
         self.assertEqual([m["json"]["sku"] for m in requests], ["ok", "invalid", "default"])
+        self.assertEqual(with_data.tree.root_steps[0].request_body, original_body)
+        for single, chained in zip(requests[:2], chain_requests):
+            for field in ("json", "params", "headers"):
+                self.assertEqual(single[field], chained[field])
+        self.assertEqual(requests[2]["json"], original_body)
         self.assertEqual([r["success"] for r in [*reports, *default]], [True, True, True])

@@ -1,15 +1,16 @@
-"""注册MCP平台接口并保持原有路径和权限依赖。"""
+"""注册MCP平台接口并保持原有权限依赖。"""
 
 from fastapi import APIRouter, FastAPI
 
 from enums import ResourceTag
 from services import DependAuth, DependPermission
-from ..route_policy import AUTOTEST_PREFIX, CAPTURE_PREFIX, RUNTIME_PREFIX
-from ..operation_native import router as step_router, task_router
-from .autotest_jmeter_import_view import autotest_jmeter_import
-from .autotest_mcp_capture_view import capture_router
-from .autotest_mcp_identity_view import identity_router
-from .autotest_mcp_publication_view import autotest_mcp_publication
+from ..route_policy import CAPTURE_PREFIX, IMPORT_PREFIX, MCP_PREFIX, PUBLICATION_PREFIX, RUNTIME_PREFIX
+from .execution_view import step_router
+from .task_view import task_router
+from .jmeter_import_view import autotest_jmeter_import
+from .capture_view import capture_router
+from .identity_view import identity_router
+from .publication_view import autotest_mcp_publication
 
 
 def register_mcp_routers(app: FastAPI) -> None:
@@ -18,12 +19,12 @@ def register_mcp_routers(app: FastAPI) -> None:
     :param app: 平台应用
     :return: 无
     """
-    router = APIRouter(prefix=AUTOTEST_PREFIX, dependencies=[DependPermission])
-    router.include_router(autotest_jmeter_import, prefix="/case", tags=[ResourceTag.CASE.desc])
+    router = APIRouter(prefix=MCP_PREFIX, dependencies=[DependPermission])
+    router.include_router(autotest_jmeter_import, prefix=IMPORT_PREFIX, tags=[ResourceTag.CASE.desc])
     router.include_router(capture_router, prefix=CAPTURE_PREFIX, tags=[ResourceTag.CASE.desc])
-    router.include_router(autotest_mcp_publication, prefix="/mcp/publication", tags=[ResourceTag.CASE.desc])
+    router.include_router(autotest_mcp_publication, prefix=PUBLICATION_PREFIX, tags=[ResourceTag.CASE.desc])
     router.include_router(step_router, prefix=RUNTIME_PREFIX, tags=[ResourceTag.STEP.desc])
     router.include_router(task_router, prefix=RUNTIME_PREFIX, tags=[ResourceTag.TASK.desc])
     app.include_router(router)
-    app.include_router(identity_router, prefix=AUTOTEST_PREFIX + "/mcp/identity",
+    app.include_router(identity_router, prefix=MCP_PREFIX + "/identity",
                        tags=[ResourceTag.CASE.desc], dependencies=[DependAuth])

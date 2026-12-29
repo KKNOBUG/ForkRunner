@@ -16,7 +16,7 @@ from applications.autotest.schemas.autotest_step_schema import (
     AutoTestTcpDebugRequest,
     StepVariablesBase,
 )
-from applications.mcp.services.autotest_jmeter_import import import_jmeter_preview
+from applications.mcp.services.jmeter.parser import import_jmeter_preview
 from applications.autotest.services.autotest_step_debug_service import StepDebugService
 from applications.autotest.services.autotest_step_engine import AutoTestStepExecutionEngine, StepExecutionContext
 from services import CTX_USERNAME, DataScope

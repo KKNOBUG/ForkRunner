@@ -8,9 +8,9 @@ from tortoise.transactions import in_transaction
 
 from applications.mcp.tests.mysql_fixture import setup_mysql
 from applications.autotest.dependencies import get_autotest_api_services
-from applications.mcp.draft_environment import CREATE_APP_CONFIG
+from applications.mcp.services.drafts.environment import CREATE_APP_CONFIG
 from applications.mcp.errors import ToolError
-from applications.mcp.jmeter_publication import apply_jmeter_environments, restore_jmeter_environments
+from applications.mcp.services.jmeter.environment.publication import apply_jmeter_environments, restore_jmeter_environments
 from applications.autotest.models.autotest_env_model import AutoTestEnvModel
 from services import CTX_USERNAME, DataScope
 from applications.mcp.tests.test_mcp_drafts import Context

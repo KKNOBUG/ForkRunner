@@ -9,19 +9,21 @@ from tortoise.transactions import in_transaction
 
 from applications.mcp.tests.mysql_fixture import setup_mysql
 from applications.autotest.dependencies import get_autotest_api_services
-from applications.mcp.draft_defaults import apply_defaults, publication_defaults
-from applications.mcp.draft_publisher import publish
-from applications.mcp.draft_schema import Save
-from applications.mcp.drafts import handle as draft_handle
+from applications.mcp.services.drafts.defaults import apply_defaults, publication_defaults
+from applications.mcp.services.drafts.publisher import publish
+from applications.mcp.schemas.draft_schema import Save
+from applications.mcp.services.drafts.handler import handle as draft_handle
 from applications.mcp.errors import ToolError
-from applications.mcp.import_actor import ImportContext
-from applications.mcp.imports import handle, receive_upload
+from applications.mcp.services.imports.actor import ImportContext
+from applications.mcp.services.imports.handler import handle
+from applications.mcp.services.imports.uploads import receive_upload
 from applications.autotest.models.autotest_env_config_model import AutoTestEnvBindModel, AutoTestEnvConfigModel
 from applications.autotest.models.autotest_env_model import AutoTestEnvModel
-from applications.mcp.services.autotest_jmeter_environment import match_jmeter_environments
-from applications.mcp.services.autotest_jmeter_import import import_jmeter_preview, validate_jmeter_import_target
-from applications.mcp.services.autotest_jmeter_tag import jmeter_tag_ids
-from applications.mcp.views.autotest_jmeter_import_view import autotest_jmeter_import
+from applications.mcp.services.jmeter.environment.matching import match_jmeter_environments
+from applications.mcp.services.jmeter.parser import import_jmeter_preview
+from applications.mcp.services.jmeter.preview import validate_jmeter_import_target
+from applications.mcp.services.jmeter.tags import jmeter_tag_ids
+from applications.mcp.views.jmeter_import_view import autotest_jmeter_import
 from applications.user.models.user_model import User
 from core.exceptions import ParameterException
 from services import CTX_USERNAME
@@ -63,7 +65,7 @@ class JmeterEnvironmentTest(unittest.IsolatedAsyncioTestCase):
             env_type="APP", config_host="https://example.test", config_port="443", created_user="IMPORTER",
         )
         app = FastAPI()
-        app.include_router(autotest_jmeter_import, prefix="/yk/autotest/case")
+        app.include_router(autotest_jmeter_import, prefix="/zsj/autotest/mcp/case")
         app.dependency_overrides[get_tag_scope] = DataScope.system
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
         self.addAsyncCleanup(self.client.aclose)
@@ -79,7 +81,7 @@ class JmeterEnvironmentTest(unittest.IsolatedAsyncioTestCase):
         if mode:
             data["request_config_mode"] = mode
         response = await self.client.post(
-            "/yk/autotest/case/import_jmeter_preview", data=data, files={"file": ("orders.jmx", content)}
+            "/zsj/autotest/mcp/case/import_jmeter_preview", data=data, files={"file": ("orders.jmx", content)}
         )
         self.assertEqual(response.status_code, 200)
         payload = response.json()
@@ -111,7 +113,7 @@ class JmeterEnvironmentTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self._preview(source))["scripts"][0]["case"]["case_tags"], [preferred.id])
         explicit = await model.create(tag_project=self.project, tag_name="手选")
         response = await self.client.post(
-            "/yk/autotest/case/import_jmeter_preview",
+            "/zsj/autotest/mcp/case/import_jmeter_preview",
             data={"case_project": str(self.project), "case_tags": str(explicit.id)},
             files={"file": ("orders.jmx", source)},
         )

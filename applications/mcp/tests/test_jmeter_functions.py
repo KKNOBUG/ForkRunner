@@ -5,13 +5,14 @@ from time import time_ns
 from uuid import UUID
 from xml.sax.saxutils import escape
 
-from applications.mcp.draft_generated import fixture_value
-from applications.mcp.draft_rules import safe_template
-from applications.mcp.draft_schema import GeneratorFixtures
-from applications.mcp.schemas.autotest_jmeter_import_schema import JmeterPreviewData
+from applications.mcp.services.drafts.generated import fixture_value
+from applications.mcp.services.drafts.rules import safe_template
+from applications.mcp.schemas.draft_schema import GeneratorFixtures
+from applications.mcp.schemas.jmeter_schema import JmeterPreviewData
+from applications.mcp.runtime.generators import is_imported_text
 from applications.autotest.schemas.autotest_step_schema import StepVariablesBase
-from applications.mcp.services.autotest_jmeter_functions import parse_jmeter_template
-from applications.mcp.services.autotest_jmeter_import import import_jmeter_preview
+from applications.mcp.services.jmeter.functions import parse_jmeter_template
+from applications.mcp.services.jmeter.parser import import_jmeter_preview
 from applications.autotest.services.autotest_runtime.raw_text import render_raw_text
 from applications.autotest.services.autotest_step_engine import StepExecutionContext
 from applications.mcp.tests.test_jmeter_import import http, preview
@@ -48,12 +49,18 @@ class JmeterFunctionsTest(unittest.TestCase):
         """
         values = {"year": "2026", "month": "01", "day": "03", "ip": "192.0.2.3", "port": "8080"}
         variables = [StepVariablesBase(key=key, value=value) for key, value in values.items()]
+        native = StepExecutionContext(1, "ordinary", initial_variables=variables)
         plain = StepExecutionContext(1, "MCP_USER", initial_variables=variables)
         published = StepExecutionContext(1, "MCP" + "A" * 40, initial_variables=variables)
         for template, expected in (("${year}-${month}-${day}", "2026-01-03"), ("${ip}:${port}", "192.0.2.3:8080")):
             with self.subTest(template=template):
-                self.assertEqual(plain.resolve_placeholders(template), template)
-                self.assertEqual(plain.resolve_placeholders(parse_jmeter_template(template).as_text()), expected)
+                # 普通用例名称带MCP前缀时仍应遵循平台原生的算术和拼接规则。
+                self.assertFalse(is_imported_text(template, plain))
+                self.assertEqual(plain.resolve_placeholders(template), native.resolve_placeholders(template))
+                converted = parse_jmeter_template(template).as_text()
+                self.assertTrue(is_imported_text(converted, plain))
+                self.assertTrue(is_imported_text(template, published))
+                self.assertEqual(plain.resolve_placeholders(converted), expected)
                 self.assertEqual(published.resolve_placeholders(template), expected)
 
     def test_body_detection_preserves_protocol_and_values(self) -> None:
@@ -105,7 +112,7 @@ class JmeterFunctionsTest(unittest.TestCase):
         """
         ctx = StepExecutionContext(1, "ordinary")
         legacy = "${generate_random_string(length=3, alphabet='0')}"
-        from applications.mcp.parameter_text import qualify_legacy_calls
+        from applications.mcp.services.operations.parameter_text import qualify_legacy_calls
 
         self.assertEqual(ctx.resolve_placeholders(legacy), legacy)
         trial = qualify_legacy_calls({"field": [legacy, "${generate_random_int(min_=3, max_=3)}"]})

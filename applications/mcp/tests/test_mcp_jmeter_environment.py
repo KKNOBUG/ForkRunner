@@ -7,12 +7,14 @@ from tortoise import Tortoise
 
 from applications.mcp.tests.mysql_fixture import setup_mysql
 from applications.autotest.dependencies import get_autotest_api_services
-from applications.mcp.draft_publisher import publish
-from applications.mcp.draft_schema import Save
-from applications.mcp.drafts import handle as draft_handle, preview
+from applications.mcp.services.drafts.publisher import publish
+from applications.mcp.schemas.draft_schema import Save
+from applications.mcp.services.drafts.handler import handle as draft_handle
+from applications.mcp.services.drafts.state import preview
 from applications.mcp.errors import ToolError
-from applications.mcp.import_actor import ImportContext
-from applications.mcp.imports import handle, receive_upload
+from applications.mcp.services.imports.actor import ImportContext
+from applications.mcp.services.imports.handler import handle
+from applications.mcp.services.imports.uploads import receive_upload
 from applications.autotest.models.autotest_env_model import AutoTestEnvModel
 from applications.user.models.user_model import User
 from services import CTX_USERNAME, DataScope
@@ -92,6 +94,8 @@ class JmeterEnvironmentTest(IsolatedAsyncioTestCase):
         :return: 无
         """
         first = await self._import("first", _source("第一份"))
+        self.assertEqual(first["state"], "needs_input")
+        self.assertNotIn("review_id", first)
         group, = first["jmeter_environments"]
         self.assertEqual((group["action"], group["env_name"], len(group["affected_keys"])), ("create", "UAT1", 2))
         question, = first["questions"]
@@ -101,6 +105,9 @@ class JmeterEnvironmentTest(IsolatedAsyncioTestCase):
             "jmeter_environment": {"env_name": "UAT1", "config_names": {"https://orders.test": "订单服务"}},
         }, self.ctx)
         self.assertEqual(await AutoTestEnvModel.all().count(), 0)
+        stale = await handle("get_script_import", {"import_id": first["import_id"]}, self.ctx)
+        self.assertNotIn("review_id", stale)
+        self.assertIn("get_script_context", stale["next_action"])
         receipt = await self._save(review)
         self.assertEqual(await self._save(review), receipt)
         self.assertEqual([p["action"] for p in receipt["jmeter_environments"]], ["created", "created"])
@@ -115,6 +122,41 @@ class JmeterEnvironmentTest(IsolatedAsyncioTestCase):
                          [p["env_ref"] for p in again["jmeter_environments"]])
         self.assertEqual(await self.services.env_curd.model.all().count(), 1)
         self.assertEqual(await self.services.env_config_curd.model.all().count(), 2)
+
+    async def test_import_review_after_baseline_and_publish(self) -> None:
+        """验证离线检查更换审阅标识后可直接使用查询回执发布且发布后不再提示保存。
+
+        :return: 无
+        """
+        source = f"""<jmeterTestPlan><hashTree><TestPlan/><hashTree>
+            <ThreadGroup testname="订单"/><hashTree>{http('订单详情')}
+            </hashTree></hashTree></hashTree></jmeterTestPlan>""".encode()
+        initial = await self._import("initial", source, env_name="UAT")
+        self.assertIn("待建配置", initial["next_action"])
+        await self._save(preview(await self.ctx.store.get("draft", initial["draft_id"])))
+        result = await self._import("reuse", source.replace("订单".encode(), "查询".encode()), env_name="UAT")
+        self.assertEqual(result["status"], "converted")
+        self.assertIn("verify_script_samples", result["next_action"])
+        self.assertEqual([item["code"] for item in result["review_issues"]], ["BASELINE_UNVERIFIED"])
+        step, = result["review_steps"]
+        checked = await draft_handle("verify_script_samples", {
+            "draft_id": result["draft_id"], "revision": result["revision"],
+            "samples": [{"step_key": step["step_key"], "response": {"status": 200, "body": {}}}],
+        }, self.ctx)
+        query = {"import_id": result["import_id"]}
+        current = await handle("get_script_import", query, self.ctx)
+        self.assertEqual(current["review_id"], checked["preview"]["review_id"])
+        self.assertNotEqual(current["review_id"], result["review_id"])
+        self.assertFalse(current["review_issues"])
+        self.assertIn("save_script", current["next_action"])
+        saved = await publish(self.ctx, Save(
+            request_id="save", draft_id=current["draft_id"], expected_revision=current["revision"],
+            review_id=current["review_id"], decision="confirm",
+        ), self.services, DataScope.system())
+        published = await handle("get_script_import", query, self.ctx)
+        self.assertEqual(published["state"], "published")
+        self.assertEqual(published["cases"], saved["cases"])
+        self.assertNotIn("review_id", published)
 
     async def test_project_conflict_and_ambiguous_alias(self) -> None:
         """验证文件中的应用冲突和同值别名不会触发自动创建。
