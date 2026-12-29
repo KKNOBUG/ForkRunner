@@ -137,6 +137,11 @@ class ProjectConfig(MCPSettings):
     THIRD_PARTY_USER_AUTH_URL: str = Field(..., description="第三方迁移用户的校验地址")
     # 第三方应用信息的同步地址
     THIRD_PARTY_SYNC_APPS_URL: str = Field(..., description="第三方应用信息的同步地址")
+    SCRIPT_EXECUTION_GIT_REPO: SecretStr = Field(SecretStr(""), description="脚本执行模块使用的固定 Git 仓库")
+    SCRIPT_EXECUTION_PYTHON_HOMES: Dict[str, str] = Field(
+        default_factory=dict, description="Linux Python 安装根目录，版本号优先于 default，缺省为 /usr/local",
+    )
+    SCRIPT_EXECUTION_NSJAIL_BIN: str = Field("/usr/local/bin/nsjail", description="Linux NsJail 可执行文件的绝对路径")
     OPEN_API_RELAY_URL: str = Field(default="", validation_alias=AliasChoices("OPEN_API_RELAY_URL", "OPENAI_RELAY_URL"))
 
     # 日志相关参数配置
@@ -162,6 +167,9 @@ class ProjectConfig(MCPSettings):
     OUTPUT_TEMPLATE_DIR: str = os.path.abspath(os.path.join(OUTPUT_DIR, "template"))
     OUTPUT_UPLOAD_DIR: str = os.path.abspath(os.path.join(OUTPUT_DIR, "upload"))
     OUTPUT_MEDIA_DIR: str = os.path.abspath(os.path.join(OUTPUT_DIR, "media"))
+    SCRIPT_EXECUTION_DIR: str = Field(
+        os.path.join(os.path.dirname(_PROJECT_ROOT), "scripts"), description="本机脚本分支、虚拟环境和执行产出根目录",
+    )
     OUTPUT_XLSX_DIR: str = os.path.abspath(os.path.join(OUTPUT_DIR, "xlsx"))
     SERVICES_DIR: str = os.path.abspath(os.path.join(_PROJECT_ROOT, "services"))
     STATIC_DIR: str = os.path.abspath(os.path.join(_PROJECT_ROOT, "static"))

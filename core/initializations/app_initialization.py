@@ -234,6 +234,7 @@ async def enhancer_swagger_docs_html(request: Request) -> HTMLResponse:
 
 
 def register_routers(app: FastAPI) -> None:
+    """为 app 挂载静态资源、文档和各模块的业务路由及其鉴权依赖。"""
     # 挂载静态文件
     app.mount("/static", StaticFiles(directory=PROJECT_CONFIG.STATIC_DIR), name="static")
     app.openapi_version = PROJECT_CONFIG.APP_OPENAPI_VERSION
@@ -257,6 +258,7 @@ def register_routers(app: FastAPI) -> None:
     from applications.mcp.views import register_mcp_routers
     from applications.data_generation.views import data_generation
     from services import DependAuth, DependLoginUser, DependPermission, DependSuperUser
+    from applications.script_execution.views import script_execution
 
     # 挂在路由蓝图
     app.include_router(router=router_secure, prefix="/yk/base", tags=[ResourceTag.ROUTER.desc], dependencies=[DependPermission])
@@ -275,3 +277,4 @@ def register_routers(app: FastAPI) -> None:
     register_mcp_routers(app)
     app.include_router(router=autotest_public, prefix="/yk/autotest")
     app.include_router(router=data_generation, prefix="/yk/autotest", dependencies=[DependPermission])
+    app.include_router(router=script_execution, prefix="/csc/script_execution", tags=[ResourceTag.SCRIPT_EXECUTION.desc], dependencies=[DependPermission])
